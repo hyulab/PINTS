@@ -1665,25 +1665,36 @@ def peak_bed_to_gtf(pl_df, mn_df, save_to, version=""):
     -------
 
     """
-    result = pd.concat([pl_df, mn_df])
-    result["attribute"] = "peak_name " + result["name"] + "; reads " + result["reads"].map(str) + "; pval " + result[
-        "pval"].map(str) + "; qval " + result["padj"].map(str) + "; mu_bg " + result["mu_0"].map(str) + "; pi_bg " + \
-                          result["pi_0"].map(str) + "; mu_peak " + result["mu_1"].map(str) + "; pi_peak " + result[
-                              "pi_1"].map(str) + "; ler1 " + result["ler_1"].map(str) + "; ler2 " + result["ler_2"].map(
-        str) + "; ler3 " + result["ler_3"].map(str) + "; summit " + result["summit"].map(str)
-
-    result["source"] = "PINTS_ver{ver}".format(ver=version)
-    result["feature"] = "peak"
-    result["frame"] = 0
+    # Only the columns the GTF uses, sorted first and formatted in row blocks: building the attribute strings of
+    # every candidate at once (tens of millions with --debug on deep run-on libraries) and copying them through the
+    # sort held several times the table in memory. The sort is on (chromosome, start) only, so sorting before the
+    # attribute is built gives the same row order, and to_csv formats every row independently of its block.
+    attr_cols = ("name", "reads", "pval", "padj", "mu_0", "pi_0", "mu_1", "pi_1", "ler_1", "ler_2", "ler_3", "summit")
+    cols = ["chromosome", "start", "end", "strand"] + list(attr_cols)
+    result = pd.concat([pl_df.loc[:, cols], mn_df.loc[:, cols]])
     result["start"] += 1
-    result = result.sort_values(by=["chromosome", "start"])
-    result.loc[:, ("chromosome", "source", "feature",
-                   "start", "end", "padj", "strand",
-                   "frame", "attribute")].to_csv(save_to,
-                                                 sep="\t",
-                                                 index=False,
-                                                 header=False)
+    # a fresh index: the strands' frames share index labels, which the column assignments below would align on
+    result = result.sort_values(by=["chromosome", "start"]).reset_index(drop=True)
+    source = "PINTS_ver{ver}".format(ver=version)
+    with open(save_to, "w") as fh:
+        for lo in range(0, max(result.shape[0], 1), _GTF_BLOCK_ROWS):
+            block = result.iloc[lo:lo + _GTF_BLOCK_ROWS]
+            out = pd.DataFrame({"chromosome": block["chromosome"], "source": source, "feature": "peak",
+                                "start": block["start"], "end": block["end"], "padj": block["padj"],
+                                "strand": block["strand"], "frame": 0})
+            out["attribute"] = "peak_name " + block["name"] + "; reads " + block["reads"].map(str) + "; pval " + \
+                block["pval"].map(str) + "; qval " + block["padj"].map(str) + "; mu_bg " + block["mu_0"].map(str) + \
+                "; pi_bg " + block["pi_0"].map(str) + "; mu_peak " + block["mu_1"].map(str) + "; pi_peak " + \
+                block["pi_1"].map(str) + "; ler1 " + block["ler_1"].map(str) + "; ler2 " + \
+                block["ler_2"].map(str) + "; ler3 " + block["ler_3"].map(str) + "; summit " + \
+                block["summit"].map(str)
+            out.to_csv(fh, sep="\t", index=False, header=False)
+            del block, out
+    del result  # the sort below re-reads the file; the table is not needed while it runs
     index_bed_file(save_to)
+
+
+_GTF_BLOCK_ROWS = 1 << 20
 
 
 def _merge_rep_strand(files, fn, block=None):
