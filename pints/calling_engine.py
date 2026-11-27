@@ -1226,6 +1226,30 @@ def _check_window_block(rc_file, chromosome_name, peak_lines, context_lines, ctx
     return bins, None
 
 
+def _check_window_frame(strand_sign, *args):
+    """Pool task: `_check_window_block`, with its rows returned as a `_bins_to_df` frame (error unchanged).
+
+    A frame pickles and unpickles into a few numpy columns; the rows as tuples became one Python object per
+    value in the parent, about 2.5 times the frame's memory (tens of GB on deep 3' run-on libraries).
+    """
+    bins, err = _check_window_block(*args)
+    return _bins_to_df(bins, strand_sign), err
+
+
+def _concat_unit_frames(frames, strand_sign):
+    """One unit's chunk frames as the single `_bins_to_df` frame of all their rows.
+
+    Empty chunks are left out (their columns are object dtype and would upcast the others, as in
+    `_concat_result_frames`); the index is renumbered as `_bins_to_df` numbers the rows of one list.
+    """
+    non_empty = [f for f in frames if f.shape[0] > 0]
+    if not non_empty:
+        return _bins_to_df([], strand_sign)
+    if len(non_empty) == 1:
+        return non_empty[0]
+    return pd.concat(non_empty, ignore_index=True)
+
+
 def _bins_to_df(bins, strand_sign):
     result_df = pd.DataFrame(bins, columns=_RESULT_COLUMNS)
     result_df["strand"] = strand_sign
@@ -1315,7 +1339,11 @@ def _run_tasks(pool, func, tasks, costs=None):
 
 
 def _indexed_call(i, func, args):
-    return i, func(*args)
+    """Pool-side wrapper of `_run_tasks` tasks. The pool lives for the whole run, so after each task the heap it
+    freed is handed back to the OS; otherwise each worker keeps its largest task's peak mapped to the end."""
+    res = func(*args)
+    _release_free_heap()
+    return i, res
 
 
 def _index_bed_task(path):
@@ -1577,7 +1605,7 @@ def evaluate_strand_jobs(jobs, fdr_target, pool=None, thread_n=1, **kwargs):
                 context, bounds = lines, (index.start_arr, index.end_arr)
             else:
                 context, bounds = _context_for(index, lines, lo, hi)
-            p2_tasks.append((u[2], u[1], lines[lo:hi], context, slim, fdr_target, disable_ler, sensitive,
+            p2_tasks.append((u[4], u[2], u[1], lines[lo:hi], context, slim, fdr_target, disable_ler, sensitive,
                              fc_cutoff, init_dens_cutoff, init_height_cutoff, None, bounds))
             p2_owner.append(ui)
             # a chunk's run time follows the subpeaks' total width more closely than their number (dense
@@ -1586,25 +1614,28 @@ def evaluate_strand_jobs(jobs, fdr_target, pool=None, thread_n=1, **kwargs):
     _phase("phase2 setup")
     if pool is not None:
         start_deferred_releases()  # the tests below write no files
-    p2_res = _run_tasks(pool, _check_window_block, p2_tasks, costs=p2_costs)
+    p2_res = _run_tasks(pool, _check_window_frame, p2_tasks, costs=p2_costs)
+    del p2_tasks
     _phase("phase2 tests")
     for r in pending_index:
         r.get()
 
-    per_unit_bins = [[] for _ in units]
+    per_unit_frames = [[] for _ in units]
     stopped = [False] * len(units)
-    for ui, (bins, err) in zip(p2_owner, p2_res):
+    for ui, (frame, err) in zip(p2_owner, p2_res):
         if stopped[ui]:
             continue
-        per_unit_bins[ui].extend(bins)
+        per_unit_frames[ui].append(frame)
         if err is not None:  # original loop stops at the first TypeError of a chromosome
             stopped[ui] = True
             logger.error(str(units[ui][1]) + "\t" + str(units[ui][5]))
             logger.error(err)
+    del p2_res
 
     sub_dfs = [[] for _ in jobs]
     for ui, u in enumerate(units):
-        sub_dfs[u[0]].append(_bins_to_df(per_unit_bins[ui], u[4]))
+        sub_dfs[u[0]].append(_concat_unit_frames(per_unit_frames[ui], u[4]))
+        per_unit_frames[ui] = None  # the chunks are copied into the unit's frame
     return sub_dfs
 
 
@@ -1794,6 +1825,9 @@ def peaks_single_strand(per_base_cov, output_file, shared_peak_definitions, stra
         return None  # let the caller re-run inline so the failure surfaces at the original point
     log_assert(len(sub_dfs) > 0, "No signal found across all chromosomes!", logger)
     tmp_df = _concat_result_frames(sub_dfs)
+    sub_dfs = None
+    if defer_filtering and precomputed is not None:
+        precomputed.clear()  # the caller's list of per-chromosome frames, now copied into tmp_df
 
     if kwargs.get("output_diagnostics", False):
         tmp_df.to_csv(output_file.replace(".bed", "_debug.csv"), index=False)
@@ -3103,6 +3137,9 @@ def peak_calling(input_bam, output_dir=".", output_prefix="pints", **kwargs):
                     deferred_filtering[(rep, label)] = _ParallelIndexedBed(pool, tmp_df, out_file, fdr_target,
                                                                            kwargs, n_chunks=thread_n)
                     precomputed.pop((rep, label), None)
+                    # the pool has the table now; this name would keep the last strand's candidates alive through
+                    # pairing, QC and the --debug GTF
+                    tmp_df = None
     # pairing of every sample on the pool (only for the plain path: no epigenomic annotation / diagnostics,
     # which re-use df_dict afterwards); results are consumed below in sample order
     deferred_pairing = {}
