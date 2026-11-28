@@ -1463,7 +1463,7 @@ def get_coverage(input_bam, library_type, chromosome_startswith, output_dir, out
     return result_pl, result_mn
 
 
-def index_bed_file(file_path, logger=None):
+def index_bed_file(file_path, logger=None, presorted=False):
     """
     Compress and index a bed file
 
@@ -1473,6 +1473,9 @@ def index_bed_file(file_path, logger=None):
         Path to the plain bed file to be compressed and indexed
     logger : None or a logger
         Logger to write error info
+    presorted : bool
+        The file is already in ``bedtools sort`` order (`bed_ops.sort_order_codes`): it is compressed as it is,
+        without reading it into memory
     Returns
     -------
 
@@ -1485,12 +1488,15 @@ def index_bed_file(file_path, logger=None):
     # compress and index (sorted as BedTool(file_path).bgzip(in_place=True, force=True) sorts: bedtools sort)
     fn = file_path + ".gz"
     preset = "bed" if fn.find("bed") != -1 else "gff"
-    sorted_path = file_path + ".sorted.tmp"
-    bed_ops.write_lines(bed_ops.sort_lines(bed_ops.read_lines(file_path)), sorted_path)
-    try:
-        pysam.tabix_compress(sorted_path, fn, force=True)
-    finally:
-        os.remove(sorted_path)
+    if presorted:
+        pysam.tabix_compress(file_path, fn, force=True)
+    else:
+        sorted_path = file_path + ".sorted.tmp"
+        bed_ops.write_lines(bed_ops.sort_lines(bed_ops.read_lines(file_path)), sorted_path)
+        try:
+            pysam.tabix_compress(sorted_path, fn, force=True)
+        finally:
+            os.remove(sorted_path)
     pysam.tabix_index(fn, preset=preset, force=True, csi=True)
     # remove original file
     os.remove(file_path)
@@ -1669,16 +1675,23 @@ def peak_bed_to_gtf(pl_df, mn_df, save_to, version=""):
     # every candidate at once (tens of millions with --debug on deep run-on libraries) and copying them through the
     # sort held several times the table in memory. The sort is on (chromosome, start) only, so sorting before the
     # attribute is built gives the same row order, and to_csv formats every row independently of its block.
+    # index_bed_file used to read the file back and put it in `bedtools sort` order, holding every line; the rows
+    # are put in that order here instead (bed_ops.sort_order_codes, the same order sort_lines gives the lines in
+    # this row order), so the file is written sorted and compressed without being read again.
     attr_cols = ("name", "reads", "pval", "padj", "mu_0", "pi_0", "mu_1", "pi_1", "ler_1", "ler_2", "ler_3", "summit")
     cols = ["chromosome", "start", "end", "strand"] + list(attr_cols)
     result = pd.concat([pl_df.loc[:, cols], mn_df.loc[:, cols]])
     result["start"] += 1
     # a fresh index: the strands' frames share index labels, which the column assignments below would align on
     result = result.sort_values(by=["chromosome", "start"]).reset_index(drop=True)
+    from pints import bed_ops
+    codes, names = pd.factorize(result["chromosome"])
+    order = bed_ops.sort_order_codes(codes, [str(c) for c in names], result["start"].to_numpy(dtype=np.int64))
+    del codes
     source = "PINTS_ver{ver}".format(ver=version)
     with open(save_to, "w") as fh:
         for lo in range(0, max(result.shape[0], 1), _GTF_BLOCK_ROWS):
-            block = result.iloc[lo:lo + _GTF_BLOCK_ROWS]
+            block = result.iloc[order[lo:lo + _GTF_BLOCK_ROWS]]
             out = pd.DataFrame({"chromosome": block["chromosome"], "source": source, "feature": "peak",
                                 "start": block["start"], "end": block["end"], "padj": block["padj"],
                                 "strand": block["strand"], "frame": 0})
@@ -1690,8 +1703,8 @@ def peak_bed_to_gtf(pl_df, mn_df, save_to, version=""):
                 block["summit"].map(str)
             out.to_csv(fh, sep="\t", index=False, header=False)
             del block, out
-    del result  # the sort below re-reads the file; the table is not needed while it runs
-    index_bed_file(save_to)
+    del result, order
+    index_bed_file(save_to, presorted=True)
 
 
 _GTF_BLOCK_ROWS = 1 << 20

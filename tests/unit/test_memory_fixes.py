@@ -157,3 +157,31 @@ def test_chunk_frames_equal_whole_list_frame(sign):
             got = ce._concat_unit_frames(frames, sign)
             pd.testing.assert_frame_equal(got, whole, check_exact=True)
             assert list(got.dtypes) == list(whole.dtypes)
+
+
+@pytest.mark.parametrize("gtf", [False, True])
+def test_sort_order_codes_matches_sort_lines(gtf):
+    """The row order computed without the lines is the order sort_lines gives the lines (ties included)."""
+    rng = random.Random(4242)
+    sc = 4 if gtf else 2
+    for n in (0, 1, 5, 17, 40, 200, 3000):
+        for _ in range(10):
+            lines = _random_records(rng, n, gtf)
+            fields = [ln.split("\t") for ln in lines]
+            names = sorted({f[0] for f in fields}, key=lambda c: rng.random())  # codes in no particular order
+            code_of = {c: k for k, c in enumerate(names)}
+            order = bed_ops.sort_order_codes([code_of[f[0]] for f in fields], names, [int(f[sc - 1]) for f in fields])
+            assert [lines[i] for i in order] == bed_ops.sort_lines(list(lines))
+
+
+def test_presorted_index_equals_sorting_index(tmp_path):
+    rng = random.Random(99)
+    lines = _random_records(rng, 2000, True)
+    # (sort_lines is not idempotent: re-sorting sorted records can reorder ties, so a file is sorted exactly once)
+    for name, content in (("a", lines), ("b", bed_ops.sort_lines(list(lines)))):
+        with open(tmp_path / (name + ".gtf"), "w") as fh:
+            fh.writelines(content)
+    io_engine.index_bed_file(str(tmp_path / "a.gtf"))
+    io_engine.index_bed_file(str(tmp_path / "b.gtf"), presorted=True)
+    for ext in (".gz", ".gz.csi"):
+        assert (tmp_path / ("a.gtf" + ext)).read_bytes() == (tmp_path / ("b.gtf" + ext)).read_bytes()

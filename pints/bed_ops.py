@@ -190,13 +190,36 @@ def sort_lines(lines, start_column=None):
     for chrom in sorted(by_chrom, key=lambda c: c.encode()):
         members, starts = by_chrom.pop(chrom)
         # a zero-length record is loaded as [start - 1, end + 1) and sorted on start + 1: its own start
-        starts = np.frombuffer(starts, dtype=np.int64)
-        if np.unique(starts).shape[0] == starts.shape[0]:
-            order = np.argsort(starts, kind="stable").tolist()
-        else:
-            order = _std_sort(list(range(len(members))), starts.tolist())
+        order = _chrom_order(np.frombuffer(starts, dtype=np.int64))
         out.extend(lines[members[j]] for j in order)
     return out
+
+
+def _chrom_order(starts):
+    """Positions of one chromosome's records (`starts`, int64, in input order) in ``bedtools sort`` order."""
+    if np.unique(starts).shape[0] == starts.shape[0]:
+        return np.argsort(starts, kind="stable").tolist()
+    return _std_sort(list(range(starts.shape[0])), starts.tolist())
+
+
+def sort_order_codes(codes, names, starts):
+    """
+    Row numbers of records in ``bedtools sort`` order, without their lines: `codes` (int, one per row, input order)
+    index `names` (the chromosomes), `starts` are the rows' sort keys (the column `sort_lines` sorts on). The same
+    order `sort_lines` gives the records written as lines in this row order.
+    """
+    codes = np.asarray(codes)
+    starts = np.asarray(starts, dtype=np.int64)
+    if codes.shape[0] == 0:
+        return np.zeros(0, dtype=np.int64)
+    by_code = np.argsort(codes, kind="stable")  # each chromosome's rows, in input order
+    bounds = np.searchsorted(codes[by_code], np.arange(len(names) + 1))
+    out = []
+    for k in sorted(range(len(names)), key=lambda c: names[c].encode()):
+        members = by_code[bounds[k]:bounds[k + 1]]
+        if members.shape[0]:
+            out.append(members[np.asarray(_chrom_order(starts[members]), dtype=np.int64)])
+    return np.concatenate(out)
 
 
 def _span(r):
