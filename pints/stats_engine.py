@@ -20,6 +20,7 @@ import sys
 
 try:
     import pysam
+    import math
     import numpy as np
     from scipy.stats import poisson, chi2
     from scipy.special import gamma, digamma, polygamma, gammaln, psi, factorial, xlogy, pdtrc
@@ -402,6 +403,155 @@ try:
             exact[c] = st == 0 or st == 1 or pi == 0.
         return mus, status, certain, exact
 
+
+    # ---- one EM iteration of `ZIP._fit_fast` in a single call, bit-identical to the numpy version ------------
+    # First sum, (v where zero else 0.0): adding 0.0 changes nothing, so each of _pw_masked's partial sums is v
+    # added to itself as many times as its range has zeros. With per-lane zero counts (the leaves of the tree
+    # start at multiples of 8, so lane j is index j mod 8), every leaf is a lookup in a table of repeated
+    # additions of v, combined in _pw_masked's order.
+    @_nb.njit(cache=True)
+    def _zero_counts(mask):
+        n = mask.shape[0]
+        pref = np.zeros(n + 1, np.int32)
+        lane = np.zeros((8, n // 8 + 2), np.int32)
+        for i in range(n):
+            pref[i + 1] = pref[i] + (1 if mask[i] else 0)
+        for r in range(8):
+            q = 0
+            for i in range(r, n, 8):
+                lane[r, q + 1] = lane[r, q] + (1 if mask[i] else 0)
+                q += 1
+            while q + 1 < lane.shape[1]:
+                lane[r, q + 1] = lane[r, q]
+                q += 1
+        return pref, lane
+
+    @_nb.njit(cache=True)
+    def _pw_counted(pref, lane, tab, lo, n):
+        if n < 8:
+            return tab[pref[lo + n] - pref[lo]]
+        elif n <= 128:
+            m = n - (n % 8)
+            q0 = lo // 8
+            q1 = (lo + m) // 8
+            r0 = tab[lane[0, q1] - lane[0, q0]]
+            r1 = tab[lane[1, q1] - lane[1, q0]]
+            r2 = tab[lane[2, q1] - lane[2, q0]]
+            r3 = tab[lane[3, q1] - lane[3, q0]]
+            r4 = tab[lane[4, q1] - lane[4, q0]]
+            r5 = tab[lane[5, q1] - lane[5, q0]]
+            r6 = tab[lane[6, q1] - lane[6, q0]]
+            r7 = tab[lane[7, q1] - lane[7, q0]]
+            res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))
+            a = tab[1]
+            for _ in range(pref[lo + n] - pref[lo + m]):
+                res += a
+            return res
+        else:
+            n2 = n // 2
+            n2 -= n2 % 8
+            return _pw_counted(pref, lane, tab, lo, n2) + _pw_counted(pref, lane, tab, lo + n2, n - n2)
+
+    @_nb.njit(cache=True)
+    def _masked_sum_zero(pref, lane, a):
+        """`_masked_sum(mask, a, 0.)` for a >= 0, from `_zero_counts(mask)`."""
+        tab = np.empty(17)
+        tab[0] = 0.0
+        for c in range(1, 17):
+            tab[c] = tab[c - 1] + a
+        res = 0.0
+        n = pref.shape[0] - 1
+        lo = 0
+        while lo < n:
+            m = min(8192, n - lo)
+            res += _pw_counted(pref, lane, tab, lo, m)
+            lo += m
+        return res
+
+    # Second sum, ((1 - v) where zero else 1.0): the same additions as _pw_masked, the value picked by indexing
+    # instead of a branch (the mask is random, so the branch is mispredicted about half the time).
+    @_nb.njit(cache=True)
+    def _pw_indexed(m8, lo, n, ab):
+        if n < 8:
+            res = 0.0
+            for i in range(lo, lo + n):
+                res += ab[m8[i]]
+            return res
+        elif n <= 128:
+            r0 = ab[m8[lo]]
+            r1 = ab[m8[lo + 1]]
+            r2 = ab[m8[lo + 2]]
+            r3 = ab[m8[lo + 3]]
+            r4 = ab[m8[lo + 4]]
+            r5 = ab[m8[lo + 5]]
+            r6 = ab[m8[lo + 6]]
+            r7 = ab[m8[lo + 7]]
+            i = 8
+            m = n - (n % 8)
+            while i < m:
+                r0 += ab[m8[lo + i]]
+                r1 += ab[m8[lo + i + 1]]
+                r2 += ab[m8[lo + i + 2]]
+                r3 += ab[m8[lo + i + 3]]
+                r4 += ab[m8[lo + i + 4]]
+                r5 += ab[m8[lo + i + 5]]
+                r6 += ab[m8[lo + i + 6]]
+                r7 += ab[m8[lo + i + 7]]
+                i += 8
+            res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))
+            while i < n:
+                res += ab[m8[lo + i]]
+                i += 1
+            return res
+        else:
+            n2 = n // 2
+            n2 -= n2 % 8
+            return _pw_indexed(m8, lo, n2, ab) + _pw_indexed(m8, lo + n2, n - n2, ab)
+
+    @_nb.njit(cache=True)
+    def _masked_sum_indexed(m8, a, b):
+        """`_masked_sum(mask, a, b)` with `m8 = mask.view(np.uint8)`."""
+        ab = np.empty(2)
+        ab[0] = b
+        ab[1] = a
+        res = 0.0
+        n = m8.shape[0]
+        lo = 0
+        while lo < n:
+            m = min(8192, n - lo)
+            res += _pw_indexed(m8, lo, m, ab)
+            lo += m
+        return res
+
+    @_nb.njit(cache=True)
+    def _em_step(pref, lane, m8, v, n_obs, sum_w, kf, logfact, buf):
+        """M-step and the log-likelihood terms before exp: buf[:-1] = xlogy(k, lamb) - logfact - lamb, and
+        buf[-1] = -lamb for the next E-step. math.log is the C library's log, as in scipy's xlogy."""
+        pi = _masked_sum_zero(pref, lane, v) / n_obs
+        lamb = sum_w / _masked_sum_indexed(m8, 1 - v, 1.)
+        if not (lamb >= 0):
+            return pi, lamb, False
+        log_lamb = math.log(lamb) if lamb > 0 else -math.inf
+        n = kf.shape[0]
+        for i in range(n):
+            x = kf[i] * log_lamb if kf[i] != 0 else 0.0  # xlogy: 0 where k == 0
+            buf[i] = (x - logfact[i]) - lamb
+        buf[n] = -lamb
+        return pi, lamb, True
+
+    @_nb.njit(cache=True)
+    def _ll_clip(t, pi, zero_first, eps):
+        """(1 - pi) * minimum(exp_terms, 1), pi added to the count-0 term, then maximum(., eps): in place."""
+        q = 1 - pi
+        for i in range(t.shape[0]):
+            e = t[i]
+            t[i] = q * (e if e < 1. else 1.)
+        if zero_first:
+            t[0] += pi
+        for i in range(t.shape[0]):
+            if not (t[i] > eps):
+                t[i] = eps
+
     _HAS_NUMBA = True
 except ImportError:  # pragma: no cover
     _HAS_NUMBA = False
@@ -450,6 +600,16 @@ def numba_warmup():
 
 
 _EPS = np.finfo(float).eps
+
+
+def _unique_counts(window):
+    """``np.unique(window, return_counts=True)``; for non-negative integer windows from a bincount, which gives the
+    same values, counts and dtypes without sorting the window."""
+    if window.ndim == 1 and window.dtype.kind in "iu" and window.shape[0] and window.min() >= 0:
+        bc = np.bincount(window)
+        u = np.flatnonzero(bc)
+        return u.astype(window.dtype), bc[u]
+    return np.unique(window, return_counts=True)
 
 
 class _LLCache:
@@ -677,7 +837,7 @@ class ZIP(StatModel):
         I = len(window)
         prev_likelihood = 0.
         likelihoods = []
-        u_ele, c_ele = np.unique(window, return_counts=True)
+        u_ele, c_ele = _unique_counts(window)
         if _HAS_NUMBA and not self.debug and window.ndim == 1:
             fast = self._fit_fast(window, zero_elements, u_ele, c_ele, I, lamb, pi)
             if fast is not None:
@@ -734,23 +894,41 @@ class ZIP(StatModel):
         sums with numpy's summation tree, and for 0 <= v <= 1 (indicator * window) equals the float64
         cast of window bit for bit. Returns None (caller runs the original loop from the start) whenever
         a precondition does not hold, so results are always identical to the original implementation.
+
+        Each iteration is one compiled call (`_em_step`: both masked sums, the M-step and the log-likelihood
+        terms before exp) plus numpy's exp and log, the only operations whose results depend on the
+        implementation. Everything else is correctly rounded arithmetic in the same order as the numpy code.
+        The next E-step's exp(-lamb) is computed in the same np.exp call as the log-likelihood terms.
         """
         sum_w = window.astype(np.float64).sum()
         if not np.isfinite(sum_w) or not _LLCache.supported(u_ele):
             return None
-        llc = _LLCache(u_ele, c_ele)
+        k = u_ele - np.asarray(0)   # same promotion as scipy's ``asarray(k) - asarray(loc)``
+        kf = k.astype(np.float64)
+        logfact = gammaln(k + 1)
+        zero_first = bool(u_ele[0] == 0)  # u_ele is sorted and unique
+        n_u = k.shape[0]
+        buf = np.empty(n_u + 1)
+        terms = buf[:n_u]
         mask = np.ascontiguousarray(zero_elements)
+        pref, lane = _zero_counts(mask)
+        m8 = mask.view(np.uint8)
+        exp_neg_lamb = np.exp(-lamb)
         n_iter = 0
         prev_likelihood = 0.
         while True:
-            v = pi / (pi + np.exp(-lamb) * (1 - pi))
+            v = pi / (pi + exp_neg_lamb * (1 - pi))
             if not (0. <= v <= 1.):
                 return None
-            pi = np.float64(_masked_sum(mask, float(v), 0.)) / I        # == hat_z.sum() / I
-            lamb = sum_w / np.float64(_masked_sum(mask, float(1 - v), 1.))  # == (ind * w).sum() / ind.sum()
-            if not (lamb >= 0):
+            pi_f, lamb_f, ok = _em_step(pref, lane, m8, float(v), I, float(sum_w), kf, logfact, buf)
+            pi, lamb = np.float64(pi_f), np.float64(lamb_f)
+            if not ok:
                 return None
-            likelihood = llc.log_likelihood(pi, lamb)
+            np.exp(buf, out=buf)
+            exp_neg_lamb = buf[n_u]
+            _ll_clip(terms, pi_f, zero_first, _EPS)
+            np.log(terms, out=terms)
+            likelihood = (terms * c_ele).sum()
             if n_iter > 0:
                 if abs(likelihood - prev_likelihood) < self.stop_diff:
                     return lamb, lamb, pi, likelihood, True
