@@ -572,7 +572,7 @@ def configure_fast_math(enabled):
 def _apply_fast_math(enabled):
     """`register_option` hook for `peak_calling(fast_math=...)` / `--fast-math`."""
     if not configure_fast_math(enabled) and enabled:
-        return "--fast-math needs numba (pip install 'pyPINTS[fast]'); using the exact fits instead."
+        return "--fast-math needs numba, which could not be imported; using the exact fits instead."
     return None
 
 

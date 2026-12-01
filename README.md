@@ -25,11 +25,12 @@ Alternatively, you can clone this repo to a local directory, then run the follow
 python setup.py install
 ```
 
-Two optional extras add packages that PINTS can use but does not need:
+PINTS installs [Numba](https://numba.pydata.org), which compiles the statistical kernels used during peak calling
+(on a deep PRO-seq library, about 1.6 times faster than the plain NumPy code). The kernels are compiled the first
+time PINTS runs on a machine and cached, so the first run takes up to a few minutes longer. If numba cannot be
+imported, PINTS falls back to the NumPy code.
 
-* `pip install 'pyPINTS[fast]'` installs [Numba](https://numba.pydata.org), which compiles the statistical kernels
-  used during peak calling. Results are the same with and without it; only the run time differs.
-* `pip install 'pyPINTS[plots]'` installs matplotlib, which `--debug` needs for its diagnostic plots.
+`pip install 'pyPINTS[plots]'` installs matplotlib, which `--debug` needs for its diagnostic plots.
 
 ## Get started
 
@@ -162,11 +163,11 @@ wall time of each stage (input parsing, element definition, the two testing phas
 stderr as `[phase]` lines, each measured from the end of the previous one. It does not change any output.
 
 `--fast-math` fits each tested window's background with compiled kernels that are allowed to differ from the default
-fit in the last digits. With the `fast` extra installed, it makes a genome-wide run about 1.7–2× faster at 16 threads
-and 1.3–1.5× faster at 64. The price is that the output is no longer byte-identical to a run without it: p-values and
-adjusted p-values change by small relative amounts (up to about 1e-6 in our tests), which can change a few calls near
-the FDR cutoff, and peaks whose p-values are tied can be paired differently. Without Numba, the option logs a warning
-and has no effect. It is off by default.
+fit in the last digits. It makes a genome-wide run about 1.7–2× faster at 16 threads and 1.3–1.5× faster at 64.
+The price is that the output is no longer byte-identical to a run without it: p-values and adjusted p-values change
+by small relative amounts (up to about 1e-6 in our tests), which can change a few calls near the FDR cutoff, and
+peaks whose p-values are tied can be paired differently. Without Numba, the option logs a warning and has no effect.
+It is off by default.
 
 ## Case Study: Identify Differentially Expressed TREs
 In this section, we try to identify differentially expressed TREs (promoters and enhancers) from two conditions.
