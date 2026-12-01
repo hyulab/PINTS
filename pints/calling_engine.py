@@ -1339,8 +1339,10 @@ def _run_tasks(pool, func, tasks, costs=None):
 
 
 def _indexed_call(i, func, args):
-    """Pool-side wrapper of `_run_tasks` tasks. The pool lives for the whole run, so after each task the heap it
-    freed is handed back to the OS; otherwise each worker keeps its largest task's peak mapped to the end."""
+    """Pool-side wrapper of `_run_tasks` tasks. The pool lives for the whole run, so around each task the heap
+    freed is handed back to the OS; otherwise each worker keeps its largest task's peak mapped to the end. The
+    call before the task frees the previous task's result, which is released only after it has been sent."""
+    _release_free_heap()
     res = func(*args)
     _release_free_heap()
     return i, res

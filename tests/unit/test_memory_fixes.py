@@ -209,3 +209,10 @@ def test_apply_released_on_a_pool():
         assert pool.starmap_async(ce._released_call, [(divmod, (9, 4)), (pow, (2, 5))]).get(timeout=60) == [(2, 1), 32]
         with pytest.raises(ValueError):
             ce._apply_released(pool, _boom, ("y",)).get(timeout=60)
+
+
+def test_indexed_call_releases_heap_around_task(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ce, "_release_free_heap", lambda: calls.append("trim"))
+    assert ce._indexed_call(7, lambda a: calls.append("task") or a * 2, (21,)) == (7, 42)
+    assert calls == ["trim", "task", "trim"]
