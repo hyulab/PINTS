@@ -1346,6 +1346,23 @@ def _indexed_call(i, func, args):
     return i, res
 
 
+def _released_call(func, args):
+    """Pool-side wrapper of the tasks submitted with `apply_async` / `starmap_async` (filtering, BED writing and
+    indexing, pairing). Like `_indexed_call`, it hands freed heap back to the OS after the task, and also before
+    it: a task's result (up to several GB for a filtering table) is freed only after the task returns and the
+    result is sent, so without the first call each worker keeps that memory until its next task ends."""
+    _release_free_heap()
+    try:
+        return func(*args)
+    finally:
+        _release_free_heap()
+
+
+def _apply_released(pool, func, args, **kwargs):
+    """`pool.apply_async(func, args, **kwargs)` through `_released_call`."""
+    return pool.apply_async(_released_call, (func, args), **kwargs)
+
+
 def _index_bed_task(path):
     index_bed_file(path, logger=logger)
 
@@ -1438,8 +1455,8 @@ class _ParallelIndexedBed:
         self._pool, self._gz, self._n_chunks = pool, output_file + ".gz", max(1, n_chunks)
         self._done = threading.Event()
         self._value = self._error = None
-        pool.apply_async(_filter_frame_task, (tmp_df, output_file, fdr_target, kwargs),
-                         callback=self._filtered, error_callback=self._fail)
+        _apply_released(pool, _filter_frame_task, (tmp_df, output_file, fdr_target, kwargs),
+                        callback=self._filtered, error_callback=self._fail)
 
     def _filtered(self, res):
         try:
@@ -1448,16 +1465,16 @@ class _ParallelIndexedBed:
                 return self._finish(payload)
             n = payload.shape[0]
             step = -(-n // self._n_chunks)
-            chunks = [(payload.iloc[a:a + step],) for a in range(0, n, step)]
-            self._pool.starmap_async(_bed_chunk_task, chunks, chunksize=1,
+            chunks = [(_bed_chunk_task, (payload.iloc[a:a + step],)) for a in range(0, n, step)]
+            self._pool.starmap_async(_released_call, chunks, chunksize=1,
                                      callback=self._compressed, error_callback=self._fail)
         except Exception as ex:
             self._fail(ex)
 
     def _compressed(self, parts):
         try:
-            self._pool.apply_async(_bed_assemble_task, (self._gz, parts),
-                                   callback=self._finish, error_callback=self._fail)
+            _apply_released(self._pool, _bed_assemble_task, (self._gz, parts),
+                            callback=self._finish, error_callback=self._fail)
         except Exception as ex:
             self._fail(ex)
 
@@ -1565,7 +1582,7 @@ def evaluate_strand_jobs(jobs, fdr_target, pool=None, thread_n=1, **kwargs):
     indexer = None
     if pool is not None:
         def indexer(path):
-            pending_index.append(pool.apply_async(_index_bed_task, (path,)))
+            pending_index.append(_apply_released(pool, _index_bed_task, (path,)))
     by_unit = [[] for _ in units]  # each unit's phase-1 results, in block order
     for owner, res in zip(p1_owner, p1_res):
         by_unit[owner].append(res)
@@ -2534,7 +2551,7 @@ def _pair_strands_by_chromosome(pool, strands):
             else:
                 chunks.append(([chrom], list(run)))
         candidate_bed = sample_prefix + "_%s.bed.gz" % anti_label
-        tasks = [pool.apply_async(_pair_chunk_task, (
+        tasks = [_apply_released(pool, _pair_chunk_task, (
             chunk_lines, sorted(set(chroms)), candidate_bed, len(lines),
             sample_prefix + "%s_sig_%s_part%d" % (specific_suffix, label, i), fdr_target, stringent_only, kwargs))
             for i, (chroms, chunk_lines) in enumerate(chunks)]
@@ -2604,7 +2621,7 @@ def pair(sample_prefix, df_dict, fdr_target, stringent_only, specific_suffix="",
         for a in merges:
             _merge_strands(*a)
     else:  # each writes its own output from its own two files
-        for r in [pool.apply_async(_merge_strands, a) for a in merges]:
+        for r in [_apply_released(pool, _merge_strands, a) for a in merges]:
             r.get()
     return (sample_prefix + "%s_bidirectional_peaks.bed" % specific_suffix,
             sample_prefix + "%s_divergent_peaks.bed" % specific_suffix,
@@ -3163,8 +3180,8 @@ def peak_calling(input_bam, output_dir=".", output_prefix="pints", **kwargs):
                                       :]
                 n_significant += np.sum(peak_df["padj"] < fdr_target)
                 df_dict[label] = peak_df
-            deferred_pairing[rep] = (n_significant, pool.apply_async(
-                _pair_task, (sample_prefix, df_dict, fdr_target, _stringent_only(kwargs), kwargs)))
+            deferred_pairing[rep] = (n_significant, _apply_released(
+                pool, _pair_task, (sample_prefix, df_dict, fdr_target, _stringent_only(kwargs), kwargs)))
     # peak calling (IQR)
     for rep, pl_cov_dict in enumerate(chromosome_coverage_pl):
         logger.info("Working on sample %d" % (rep + 1))
@@ -3204,7 +3221,7 @@ def peak_calling(input_bam, output_dir=".", output_prefix="pints", **kwargs):
                                                 **kwargs)
             read_args = (peaks_bed, kwargs.get("window_size_threshold", 2000))
             # the strands' tables are read in parallel on the pool (a pickled frame is an exact copy)
-            peak_tables.append((label, read_args if pool is None else pool.apply_async(_read_peak_table, read_args)))
+            peak_tables.append((label, read_args if pool is None else _apply_released(pool, _read_peak_table, read_args)))
         for label, table in peak_tables:
             peak_df = _read_peak_table(*table) if pool is None else table.get()
             n_significant += np.sum(peak_df["padj"] < fdr_target)

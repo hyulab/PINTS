@@ -185,3 +185,27 @@ def test_presorted_index_equals_sorting_index(tmp_path):
     io_engine.index_bed_file(str(tmp_path / "b.gtf"), presorted=True)
     for ext in (".gz", ".gz.csi"):
         assert (tmp_path / ("a.gtf" + ext)).read_bytes() == (tmp_path / ("b.gtf" + ext)).read_bytes()
+
+
+def _boom(x):
+    raise ValueError(x)
+
+
+def test_released_call_releases_heap_around_task(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ce, "_release_free_heap", lambda: calls.append("trim"))
+    assert ce._released_call(lambda a, b: calls.append("task") or a + b, (2, 3)) == 5
+    assert calls == ["trim", "task", "trim"]
+    calls.clear()
+    with pytest.raises(ValueError):
+        ce._released_call(_boom, ("x",))
+    assert calls == ["trim", "trim"]
+
+
+def test_apply_released_on_a_pool():
+    import multiprocessing as mp
+    with mp.get_context("fork").Pool(2) as pool:
+        assert ce._apply_released(pool, divmod, (17, 5)).get(timeout=60) == (3, 2)
+        assert pool.starmap_async(ce._released_call, [(divmod, (9, 4)), (pow, (2, 5))]).get(timeout=60) == [(2, 1), 32]
+        with pytest.raises(ValueError):
+            ce._apply_released(pool, _boom, ("y",)).get(timeout=60)
