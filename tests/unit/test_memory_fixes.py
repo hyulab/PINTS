@@ -121,6 +121,40 @@ def test_gtf_writer_blocks_match_whole_table(tmp_path, monkeypatch, n_pl, n_mn, 
     pd.testing.assert_frame_equal(mn, mn_before)
 
 
+def _odd_strands(rng, n_pl, n_mn):
+    """Strand tables whose columns concatenate to other dtypes (int and float, all-NA, object), with shuffled,
+    overlapping index labels and many tied starts."""
+    pl, mn = _peak_frame(rng, n_pl, "+"), _peak_frame(rng, n_mn, "-")
+    if n_mn:
+        mn["reads"] = mn["reads"].astype(float)  # int + float -> float64: pl's reads print as 3.0
+        mn["ler_1"] = np.nan  # all-NA float + int
+        mn["summit"] = mn["summit"].astype(object)
+        mn["start"] = mn["start"] // 50  # ties within and across strands
+    if n_pl:
+        pl["pval"] = pl["pval"].astype(object)
+        pl.loc[pl.index[0], "padj"] = np.nan
+        pl["start"] = pl["start"] // 50
+        pl.index = rng.sample(range(n_pl + n_mn), n_pl)
+    if n_mn:
+        mn.index = rng.sample(range(n_pl + n_mn), n_mn)
+    return pl, mn
+
+
+@pytest.mark.parametrize("n_pl,n_mn,block", [(300, 0, 7), (0, 300, 7), (300, 200, 1 << 20), (300, 200, 16),
+                                             (1, 1, 1), (300, 200, 1)])
+def test_gtf_writer_dtypes_ties_and_labels(tmp_path, monkeypatch, n_pl, n_mn, block):
+    rng = random.Random(7 * n_pl + n_mn + block)
+    pl, mn = _odd_strands(rng, n_pl, n_mn)
+    pl_before, mn_before = pl.copy(), mn.copy()
+    _reference_gtf(pl.copy(), mn.copy(), str(tmp_path / "ref.gtf"), version="9.9")
+    monkeypatch.setattr(io_engine, "_GTF_BLOCK_ROWS", block)
+    io_engine.peak_bed_to_gtf(pl, mn, str(tmp_path / "new.gtf"), version="9.9")
+    for ext in (".gz", ".gz.csi"):
+        assert (tmp_path / ("ref.gtf" + ext)).read_bytes() == (tmp_path / ("new.gtf" + ext)).read_bytes()
+    pd.testing.assert_frame_equal(pl, pl_before)
+    pd.testing.assert_frame_equal(mn, mn_before)
+
+
 ROW = ("chr1", 100, 105, "p1", 0.01, 7, 0.5, 0.1, 2.0, 0.2, 1.5, 102, 3, 1, 0, 1, 5)
 
 

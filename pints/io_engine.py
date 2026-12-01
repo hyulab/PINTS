@@ -1671,27 +1671,42 @@ def peak_bed_to_gtf(pl_df, mn_df, save_to, version=""):
     -------
 
     """
-    # Only the columns the GTF uses, sorted first and formatted in row blocks: building the attribute strings of
-    # every candidate at once (tens of millions with --debug on deep run-on libraries) and copying them through the
-    # sort held several times the table in memory. The sort is on (chromosome, start) only, so sorting before the
-    # attribute is built gives the same row order, and to_csv formats every row independently of its block.
-    # index_bed_file used to read the file back and put it in `bedtools sort` order, holding every line; the rows
-    # are put in that order here instead (bed_ops.sort_order_codes, the same order sort_lines gives the lines in
-    # this row order), so the file is written sorted and compressed without being read again.
+    # The rows are written in blocks, in their final order, straight from the two strands' frames: building the
+    # attribute strings of every candidate at once (tens of millions with --debug on deep run-on libraries), or
+    # copying the table through a concatenation and a sort, held several times the table in memory.
+    # The final order is computed on the keys alone. It is the order of the previous code: the concatenated rows
+    # sorted with sort_values(by=["chromosome", "start"]) (here on a frame of only those two columns; the extra
+    # +1 on start keeps the order), then put in `bedtools sort` order with bed_ops.sort_order_codes (the order
+    # sort_lines gives the lines in that row order), so the file is written sorted and compressed without being
+    # read again. Each block takes its rows from both frames and is cast to the dtypes of the concatenated
+    # columns, so every value is formatted as before (to_csv formats each row independently of its block).
+    from pints import bed_ops
     attr_cols = ("name", "reads", "pval", "padj", "mu_0", "pi_0", "mu_1", "pi_1", "ler_1", "ler_2", "ler_3", "summit")
     cols = ["chromosome", "start", "end", "strand"] + list(attr_cols)
-    result = pd.concat([pl_df.loc[:, cols], mn_df.loc[:, cols]])
-    result["start"] += 1
-    # a fresh index: the strands' frames share index labels, which the column assignments below would align on
-    result = result.sort_values(by=["chromosome", "start"]).reset_index(drop=True)
-    from pints import bed_ops
-    codes, names = pd.factorize(result["chromosome"])
-    order = bed_ops.sort_order_codes(codes, [str(c) for c in names], result["start"].to_numpy(dtype=np.int64))
-    del codes
+    n_pl = pl_df.shape[0]
+    keys = pd.concat([pl_df.loc[:, ["chromosome", "start"]], mn_df.loc[:, ["chromosome", "start"]]],
+                     ignore_index=True)
+    first = keys.sort_values(by=["chromosome", "start"]).index.to_numpy()
+    chrom = keys["chromosome"].to_numpy()[first]
+    starts = keys["start"].to_numpy()[first].astype(np.int64) + 1
+    del keys
+    codes, names = pd.factorize(chrom)
+    del chrom
+    order = first[bed_ops.sort_order_codes(codes, [str(c) for c in names], starts)]
+    del codes, starts, first
+    # the dtype of each concatenated column, one column at a time (pd.concat's rules depend on the values too:
+    # empty and all-NA columns)
+    dtypes = {c: pd.concat([pl_df[c], mn_df[c]], ignore_index=True).dtype for c in cols}
     source = "PINTS_ver{ver}".format(ver=version)
     with open(save_to, "w") as fh:
-        for lo in range(0, max(result.shape[0], 1), _GTF_BLOCK_ROWS):
-            block = result.iloc[order[lo:lo + _GTF_BLOCK_ROWS]]
+        for lo in range(0, max(order.shape[0], 1), _GTF_BLOCK_ROWS):
+            idx = order[lo:lo + _GTF_BLOCK_ROWS]
+            from_pl = idx < n_pl
+            pos = np.concatenate((np.flatnonzero(from_pl), np.flatnonzero(~from_pl)))
+            block = pd.concat([pl_df.iloc[idx[from_pl]].loc[:, cols], mn_df.iloc[idx[~from_pl] - n_pl].loc[:, cols]],
+                              ignore_index=True)
+            block = block.astype(dtypes).iloc[np.argsort(pos, kind="stable")].reset_index(drop=True)
+            block["start"] += 1
             out = pd.DataFrame({"chromosome": block["chromosome"], "source": source, "feature": "peak",
                                 "start": block["start"], "end": block["end"], "padj": block["padj"],
                                 "strand": block["strand"], "frame": 0})
@@ -1703,7 +1718,7 @@ def peak_bed_to_gtf(pl_df, mn_df, save_to, version=""):
                 block["summit"].map(str)
             out.to_csv(fh, sep="\t", index=False, header=False)
             del block, out
-    del result, order
+    del order
     index_bed_file(save_to, presorted=True)
 
 
