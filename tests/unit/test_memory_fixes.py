@@ -155,6 +155,83 @@ def test_gtf_writer_dtypes_ties_and_labels(tmp_path, monkeypatch, n_pl, n_mn, bl
     pd.testing.assert_frame_equal(mn, mn_before)
 
 
+
+SPECIAL = [np.nan, np.inf, -np.inf, -0.0, 0.0, 1e-300, 5e-324, 1e22, 1e16, 0.1 + 0.2, 1 / 3, 123456789.125]
+
+
+@pytest.mark.parametrize("n_pl,n_mn,block,threads,task_blocks,strings",
+                         [(300, 200, 1 << 20, 1, 64, "object"), (300, 200, 16, 3, 1, "object"),
+                          (300, 0, 7, 2, 1, "str"), (0, 300, 1, 1, 2, "str"), (2000, 1500, 333, 4, 1, "str"),
+                          (0, 0, 4, 3, 1, "object")])
+def test_gtf_writer_fast_lines(tmp_path, monkeypatch, n_pl, n_mn, block, threads, task_blocks, strings):
+    """Plain dtypes take the direct line formatting: same file and index as the whole-table writer, with missing
+    scores, special floats and large integers, any block size, compressed in threads."""
+    rng = random.Random(n_pl + 3 * n_mn + block)
+    pl, mn = _peak_frame(rng, n_pl, "+"), _peak_frame(rng, n_mn, "-")
+    for df in (pl, mn):
+        if df.shape[0]:
+            for c in ("padj", "pval", "mu_0", "pi_1"):
+                df.loc[df.index[::7], c] = [rng.choice(SPECIAL) for _ in range(len(df.index[::7]))]
+            df.loc[df.index[::5], "reads"] = 2 ** 62 + 1
+            df["start"] = df["start"] // 20
+        for c in ("chromosome", "strand", "name"):
+            df[c] = df[c].astype(strings)
+    pl_before, mn_before = pl.copy(), mn.copy()
+    _reference_gtf(pl.copy(), mn.copy(), str(tmp_path / "ref.gtf"), version="9.9")
+    calls = []
+    fast = io_engine._gtf_text_fast
+    monkeypatch.setattr(io_engine, "_gtf_text_fast", lambda *a: calls.append(1) or fast(*a))
+    monkeypatch.setattr(io_engine, "_GTF_BLOCK_ROWS", block)
+    monkeypatch.setattr(io_engine, "_BGZF_TASK_BLOCKS", task_blocks)
+    io_engine.peak_bed_to_gtf(pl, mn, str(tmp_path / "new.gtf"), version="9.9", threads=threads)
+    assert len(calls) == -(-(n_pl + n_mn) // block)
+    for ext in (".gz", ".gz.csi"):
+        assert (tmp_path / ("ref.gtf" + ext)).read_bytes() == (tmp_path / ("new.gtf" + ext)).read_bytes()
+    assert not (tmp_path / "new.gtf").exists()
+    pd.testing.assert_frame_equal(pl, pl_before)
+    pd.testing.assert_frame_equal(mn, mn_before)
+
+
+@pytest.mark.parametrize("change", ["name_na", "float32", "object_number", "nullable_int"])
+def test_gtf_writer_other_dtypes_keep_to_csv(tmp_path, monkeypatch, change):
+    """Columns that str() would format differently from to_csv / map(str) go through the DataFrame path."""
+    rng = random.Random(len(change))
+    pl, mn = _peak_frame(rng, 200, "+"), _peak_frame(rng, 150, "-")
+    if change == "name_na":
+        pl.loc[pl.index[3], "name"] = np.nan
+    elif change == "float32":
+        mn["mu_1"] = mn["mu_1"].astype(np.float32)
+        pl["mu_1"] = pl["mu_1"].astype(np.float32)
+    elif change == "object_number":
+        mn["summit"] = mn["summit"].astype(object)
+    else:
+        pl["reads"] = pl["reads"].astype("Int64")
+        pl.loc[pl.index[2], "reads"] = pd.NA
+    _reference_gtf(pl.copy(), mn.copy(), str(tmp_path / "ref.gtf"), version="9.9")
+    monkeypatch.setattr(io_engine, "_gtf_text_fast", None)  # would fail if called
+    io_engine.peak_bed_to_gtf(pl, mn, str(tmp_path / "new.gtf"), version="9.9", threads=2)
+    for ext in (".gz", ".gz.csi"):
+        assert (tmp_path / ("ref.gtf" + ext)).read_bytes() == (tmp_path / ("new.gtf" + ext)).read_bytes()
+
+
+@pytest.mark.parametrize("threads,task_blocks", [(1, 64), (3, 1), (2, 2)])
+def test_write_bgzf_matches_tabix_compress(tmp_path, monkeypatch, threads, task_blocks):
+    """Text in pieces of any size (empty, below, at and above a BGZF block, multi-byte characters) gives the
+    bytes pysam.tabix_compress writes for the whole text."""
+    import pysam
+    monkeypatch.setattr(io_engine, "_BGZF_TASK_BLOCKS", task_blocks)
+    rng = random.Random(threads * 10 + task_blocks)
+    B = io_engine._BGZF_BLOCK
+    alphabet = "ACGT\t\n;é"
+    for sizes in ([], [0], [1], [B - 1], [B], [B + 1], [0, B - 1, 1, 0, 2], [3 * B + 5, 7, B - 7, 5 * B],
+                  [rng.randint(0, 3 * B) for _ in range(12)], [rng.randint(0, 300) for _ in range(500)]):
+        texts = ["".join(rng.choice(alphabet) for _ in range(n)) for n in sizes]
+        (tmp_path / "plain.txt").write_text("".join(texts), encoding="utf-8")
+        pysam.tabix_compress(str(tmp_path / "plain.txt"), str(tmp_path / "ref.gz"), force=True)
+        with open(tmp_path / "new.gz", "wb") as fh:
+            io_engine._write_bgzf(fh, iter(texts), threads)
+        assert (tmp_path / "ref.gz").read_bytes() == (tmp_path / "new.gz").read_bytes(), sizes
+
 ROW = ("chr1", 100, 105, "p1", 0.01, 7, 0.5, 0.1, 2.0, 0.2, 1.5, 102, 3, 1, 0, 1, 5)
 
 

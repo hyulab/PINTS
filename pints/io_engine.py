@@ -1652,7 +1652,71 @@ def _get_value(value):
     return value
 
 
-def peak_bed_to_gtf(pl_df, mn_df, save_to, version=""):
+_BGZF_EOF = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
+_BGZF_BLOCK = 0xff00  # uncompressed bytes per BGZF block, as in htslib
+_BGZF_TASK_BLOCKS = 64  # BGZF blocks per compression task
+
+
+def bgzf_compress(data, level=6):
+    """BGZF blocks (no EOF marker) holding `data`; any concatenation of these, plus _BGZF_EOF, is a BGZF file."""
+    import struct
+    import zlib
+    out = []
+    for a in range(0, len(data), _BGZF_BLOCK):
+        chunk = data[a:a + _BGZF_BLOCK]
+        c = zlib.compressobj(level, zlib.DEFLATED, -15)
+        cdata = c.compress(chunk) + c.flush()
+        if len(cdata) > 65536 - 26:  # incompressible: store
+            c = zlib.compressobj(0, zlib.DEFLATED, -15)
+            cdata = c.compress(chunk) + c.flush()
+        out.append(struct.pack("<4BI2BH2BHH", 31, 139, 8, 4, 0, 0, 255, 6, 66, 67, 2, len(cdata) + 25))
+        out.append(cdata)
+        out.append(struct.pack("<2I", zlib.crc32(chunk), len(chunk)))
+    return b"".join(out)
+
+
+def _write_bgzf(fh, texts, threads=1):
+    """Write the concatenation of `texts` (str) to `fh` as a BGZF file, the bytes `pysam.tabix_compress` writes
+    for the same text: htslib cuts the stream into blocks of _BGZF_BLOCK bytes at fixed offsets, so whole blocks
+    can be compressed in any order, here in `threads` threads (zlib releases the GIL)."""
+    from concurrent.futures import ThreadPoolExecutor
+    step = _BGZF_BLOCK * _BGZF_TASK_BLOCKS
+    pending = b""
+    with ThreadPoolExecutor(max(1, int(threads))) as ex:
+        for text in texts:
+            data = memoryview(text.encode("utf-8"))
+            del text
+            if pending:
+                need = _BGZF_BLOCK - len(pending)
+                if len(data) < need:
+                    pending += bytes(data)
+                    continue
+                fh.write(bgzf_compress(pending + bytes(data[:need])))
+                data = data[need:]
+            cut = len(data) - len(data) % _BGZF_BLOCK
+            for part in ex.map(bgzf_compress, [data[a:min(a + step, cut)] for a in range(0, cut, step)]):
+                fh.write(part)
+            pending = bytes(data[cut:])
+            del data
+    fh.write(bgzf_compress(pending))
+    fh.write(_BGZF_EOF)
+
+
+def _gtf_lines_fast(dtypes, frames):
+    """Whether every column can be formatted with str() of its `tolist()` values as `to_csv` / `map(str)` format
+    it: int, bool and float64 columns, and columns of str values only (no missing values)."""
+    for c, dt in dtypes.items():
+        if isinstance(dt, np.dtype) and (dt.kind in "iub" or dt == np.float64):
+            continue
+        if dt == object or isinstance(dt, pd.StringDtype):
+            if all(not f[c].isna().any() and pd.api.types.infer_dtype(f[c], skipna=False) in ("string", "empty")
+                   for f in frames):
+                continue
+        return False
+    return True
+
+
+def peak_bed_to_gtf(pl_df, mn_df, save_to, version="", threads=1):
     """
     Transform intermediate peak files to gtf format
 
@@ -1663,9 +1727,11 @@ def peak_bed_to_gtf(pl_df, mn_df, save_to, version=""):
     mn_df : pd.DataFrame
         Information about peaks on negative strand
     save_to : str
-        Full path for the output
+        Full path for the output (written compressed and indexed, as `save_to`.gz and `save_to`.gz.csi)
     version : str
         Version info
+    threads : int
+        Threads for compressing the output
 
     Returns
     -------
@@ -1677,9 +1743,11 @@ def peak_bed_to_gtf(pl_df, mn_df, save_to, version=""):
     # The final order is computed on the keys alone. It is the order of the previous code: the concatenated rows
     # sorted with sort_values(by=["chromosome", "start"]) (here on a frame of only those two columns; the extra
     # +1 on start keeps the order), then put in `bedtools sort` order with bed_ops.sort_order_codes (the order
-    # sort_lines gives the lines in that row order), so the file is written sorted and compressed without being
-    # read again. Each block takes its rows from both frames and is cast to the dtypes of the concatenated
-    # columns, so every value is formatted as before (to_csv formats each row independently of its block).
+    # sort_lines gives the lines in that row order), so the file is written sorted. Each block takes its rows from
+    # both frames and is cast to the dtypes of the concatenated columns, so every value is formatted as before
+    # (to_csv formats each row independently of its block). With plain dtypes, the lines are formatted directly
+    # (the text of to_csv and map(str), in half the time); the text is compressed as index_bed_file compressed
+    # the written file, without writing it uncompressed first.
     from pints import bed_ops
     attr_cols = ("name", "reads", "pval", "padj", "mu_0", "pi_0", "mu_1", "pi_1", "ler_1", "ler_2", "ler_3", "summit")
     cols = ["chromosome", "start", "end", "strand"] + list(attr_cols)
@@ -1697,9 +1765,11 @@ def peak_bed_to_gtf(pl_df, mn_df, save_to, version=""):
     # the dtype of each concatenated column, one column at a time (pd.concat's rules depend on the values too:
     # empty and all-NA columns)
     dtypes = {c: pd.concat([pl_df[c], mn_df[c]], ignore_index=True).dtype for c in cols}
+    fast = _gtf_lines_fast(dtypes, (pl_df, mn_df))
     source = "PINTS_ver{ver}".format(ver=version)
-    with open(save_to, "w") as fh:
-        for lo in range(0, max(order.shape[0], 1), _GTF_BLOCK_ROWS):
+
+    def blocks():
+        for lo in range(0, order.shape[0], _GTF_BLOCK_ROWS):
             idx = order[lo:lo + _GTF_BLOCK_ROWS]
             from_pl = idx < n_pl
             pos = np.concatenate((np.flatnonzero(from_pl), np.flatnonzero(~from_pl)))
@@ -1707,19 +1777,40 @@ def peak_bed_to_gtf(pl_df, mn_df, save_to, version=""):
                               ignore_index=True)
             block = block.astype(dtypes).iloc[np.argsort(pos, kind="stable")].reset_index(drop=True)
             block["start"] += 1
-            out = pd.DataFrame({"chromosome": block["chromosome"], "source": source, "feature": "peak",
-                                "start": block["start"], "end": block["end"], "padj": block["padj"],
-                                "strand": block["strand"], "frame": 0})
-            out["attribute"] = "peak_name " + block["name"] + "; reads " + block["reads"].map(str) + "; pval " + \
-                block["pval"].map(str) + "; qval " + block["padj"].map(str) + "; mu_bg " + block["mu_0"].map(str) + \
-                "; pi_bg " + block["pi_0"].map(str) + "; mu_peak " + block["mu_1"].map(str) + "; pi_peak " + \
-                block["pi_1"].map(str) + "; ler1 " + block["ler_1"].map(str) + "; ler2 " + \
-                block["ler_2"].map(str) + "; ler3 " + block["ler_3"].map(str) + "; summit " + \
-                block["summit"].map(str)
-            out.to_csv(fh, sep="\t", index=False, header=False)
-            del block, out
+            text = _gtf_text_fast(block, cols, source) if fast else _gtf_text(block, source)
+            del block
+            yield text
+
+    fn = save_to + ".gz"
+    with open(fn, "wb") as fh:
+        _write_bgzf(fh, blocks(), threads)
     del order
-    index_bed_file(save_to, presorted=True)
+    # the tabix preset as index_bed_file picks it
+    pysam.tabix_index(fn, preset="bed" if fn.find("bed") != -1 else "gff", force=True, csi=True)
+    if os.path.exists(save_to):  # index_bed_file removed the plain file
+        os.remove(save_to)
+
+
+def _gtf_text(block, source):
+    out = pd.DataFrame({"chromosome": block["chromosome"], "source": source, "feature": "peak",
+                        "start": block["start"], "end": block["end"], "padj": block["padj"],
+                        "strand": block["strand"], "frame": 0})
+    out["attribute"] = "peak_name " + block["name"] + "; reads " + block["reads"].map(str) + "; pval " + \
+        block["pval"].map(str) + "; qval " + block["padj"].map(str) + "; mu_bg " + block["mu_0"].map(str) + \
+        "; pi_bg " + block["pi_0"].map(str) + "; mu_peak " + block["mu_1"].map(str) + "; pi_peak " + \
+        block["pi_1"].map(str) + "; ler1 " + block["ler_1"].map(str) + "; ler2 " + \
+        block["ler_2"].map(str) + "; ler3 " + block["ler_3"].map(str) + "; summit " + \
+        block["summit"].map(str)
+    return out.to_csv(sep="\t", index=False, header=False)
+
+
+def _gtf_text_fast(block, cols, source):
+    """`_gtf_text` for columns that pass `_gtf_lines_fast`; to_csv writes a missing score (padj) as ''."""
+    head = "\t%s\tpeak\t" % source
+    lines = [f"{ch}{head}{s}\t{e}\t{'' if q != q else q}\t{st}\t0\tpeak_name {nm}; reads {r}; pval {p}; qval {q}; "
+             f"mu_bg {m0}; pi_bg {p0}; mu_peak {m1}; pi_peak {p1}; ler1 {l1}; ler2 {l2}; ler3 {l3}; summit {sm}\n"
+             for ch, s, e, st, nm, r, p, q, m0, p0, m1, p1, l1, l2, l3, sm in zip(*(block[c].tolist() for c in cols))]
+    return "".join(lines)
 
 
 _GTF_BLOCK_ROWS = 1 << 20

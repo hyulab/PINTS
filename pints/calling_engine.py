@@ -46,7 +46,7 @@ try:
     from .io_engine import get_read_signal, get_coverage_bw, log_assert, normalize_using_input, is_zero_track, \
         npy_layout, npy_read, NPY_BLOCK, \
         index_bed_file, peak_bed_to_gtf, merge_replicates_bw, _read_signal, _coverage_bw, merge_replicate_tracks, \
-        normalize_tracks_using_input
+        normalize_tracks_using_input, bgzf_compress, _BGZF_EOF
     from . import bed_ops
     from .coverage_store import register as register_track, lookup as lookup_track, release as release_tracks, \
         is_key
@@ -1390,27 +1390,7 @@ def _stratified_filtering_task(tmp_df, output_file, fdr_target, kwargs):
     return stratified_filtering(tmp_df=tmp_df, output_file=output_file, fdr_target=fdr_target, **kwargs)
 
 
-_BGZF_EOF = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
-_BGZF_BLOCK = 0xff00  # uncompressed bytes per BGZF block, as in htslib
 _PARALLEL_WRITE_MIN_ROWS = 1  # empty tables are written by `stratified_filtering` itself
-
-
-def bgzf_compress(data, level=6):
-    """BGZF blocks (no EOF marker) holding `data`; any concatenation of these, plus _BGZF_EOF, is a BGZF file."""
-    import struct
-    import zlib
-    out = []
-    for a in range(0, len(data), _BGZF_BLOCK):
-        chunk = data[a:a + _BGZF_BLOCK]
-        c = zlib.compressobj(level, zlib.DEFLATED, -15)
-        cdata = c.compress(chunk) + c.flush()
-        if len(cdata) > 65536 - 26:  # incompressible: store
-            c = zlib.compressobj(0, zlib.DEFLATED, -15)
-            cdata = c.compress(chunk) + c.flush()
-        out.append(struct.pack("<4BI2BH2BHH", 31, 139, 8, 4, 0, 0, 255, 6, 66, 67, 2, len(cdata) + 25))
-        out.append(cdata)
-        out.append(struct.pack("<2I", zlib.crc32(chunk), len(chunk)))
-    return b"".join(out)
 
 
 def _filter_frame_task(tmp_df, output_file, fdr_target, kwargs):
@@ -3289,7 +3269,8 @@ def peak_calling(input_bam, output_dir=".", output_prefix="pints", **kwargs):
 
         if kwargs.get("output_diagnostics", False):
             peak_bed_to_gtf(pl_df=df_dict["pl"], mn_df=df_dict["mn"],
-                            save_to=sample_prefix + "_peaks.gtf", version=__version__)
+                            save_to=sample_prefix + "_peaks.gtf", version=__version__,
+                            threads=kwargs.get("thread_n", 1))
 
     for rep, pl_cov_dict in enumerate(chromosome_coverage_pl):
         housekeeping_files.append(sample_prefix + "_pl.bed.gz")
