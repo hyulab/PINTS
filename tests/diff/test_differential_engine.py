@@ -160,6 +160,7 @@ def tiny_chunks(monkeypatch):
     monkeypatch.setattr(ce, "_MIN_P2_CHUNK", 2)
 
 
+@pytest.mark.numba_replays_numpy
 @SLOW
 @given(seed=st.integers(0, 2 ** 31 - 1), strand=st.sampled_from(["+", "-"]), threads=st.sampled_from([2, 5]),
        sens=st.booleans(), iqr=st.sampled_from(["bgIQR", "pkIQR"]))
@@ -199,6 +200,7 @@ def test_forced_chunking_actually_splits(tiny_chunks):
         assert n_multi >= 1
 
 
+@pytest.mark.numba_replays_numpy
 def test_multi_job_scheduler_equals_ref(tiny_chunks):
     """Several samples x strands evaluated in one pool == per-chromosome reference evaluation."""
     _globals()
@@ -227,6 +229,7 @@ def test_multi_job_scheduler_equals_ref(tiny_chunks):
                 assert a.equals(b) and list(a.dtypes) == list(b.dtypes)
 
 
+@pytest.mark.numba_replays_numpy
 def test_tabix_fallback_path_equals_ref(monkeypatch, tiny_chunks):
     """If the in-memory index is rejected, the engine must fall back to tabix without chunking."""
     _globals()
@@ -254,6 +257,7 @@ def _shuffle_spd(spd, seed):
             os.remove(path + ".csi")
 
 
+@pytest.mark.numba_replays_numpy
 @pytest.mark.parametrize("threads", [1, 3])
 def test_tabix_fallback_on_unsorted_subpeaks_equals_ref(tiny_chunks, threads):
     """With unsorted subpeak lines the in-memory index is not supported; phase 2 must then test the subpeaks

@@ -15,6 +15,7 @@ def _same_fit(x, y):
     return len(x) == len(y) and all(type(p) == type(q) and (p == q or (p != p and q != q)) for p, q in zip(x, y))
 
 
+@pytest.mark.numba_replays_numpy
 @FAST
 @given(st.integers(0, 2 ** 31 - 1),
        st.sampled_from([3, 6, 8, 9, 20, 127, 128, 129, 1000, 5000, 8191, 8192, 8193, 10001, 20000]),
