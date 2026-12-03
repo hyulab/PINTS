@@ -46,7 +46,9 @@ def test_unique_counts_equals_np_unique(dtype):
 
 
 @pytest.mark.parametrize("w", [np.array([], dtype=np.int16), np.array([-1, 0, 3, 3], dtype=np.int16),
-                               np.array([0., 2.5, 2.5]), np.array([[0, 1], [1, 2]], dtype=np.int32)])
+                               np.array([0., 2.5, 2.5]), np.array([[0, 1], [1, 2]], dtype=np.int32),
+                               np.array([0, 3, 1 << 20, 3], dtype=np.int64),
+                               np.array([0, 3, 2 ** 63 + 5, 3], dtype=np.uint64)])
 def test_unique_counts_falls_back_to_np_unique(w):
     u, c = se._unique_counts(w)
     eu, ec = np.unique(w, return_counts=True)

@@ -604,8 +604,11 @@ _EPS = np.finfo(float).eps
 
 def _unique_counts(window):
     """``np.unique(window, return_counts=True)``; for non-negative integer windows from a bincount, which gives the
-    same values, counts and dtypes without sorting the window."""
-    if window.ndim == 1 and window.dtype.kind in "iu" and window.shape[0] and window.min() >= 0:
+    same values, counts and dtypes without sorting the window. Windows with counts of 2^20 or more (the bincount
+    would allocate one slot per value up to the largest) and uint64 windows (which ``np.bincount`` rejects before
+    NumPy 2.1) use ``np.unique``."""
+    if (window.ndim == 1 and window.dtype.kind in "iu" and window.dtype != np.uint64 and window.shape[0]
+            and window.min() >= 0 and window.max() < 1 << 20):
         bc = np.bincount(window)
         u = np.flatnonzero(bc)
         return u.astype(window.dtype), bc[u]
