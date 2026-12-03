@@ -39,10 +39,9 @@ def test_series_input_keeps_positions():
 
 
 @pytest.mark.parametrize("method", METHODS)
-def test_no_pvalues_raise_zero_division_like_statsmodels(method):
-    # independent_filtering falls back to Bonferroni on this error
-    with pytest.raises(ZeroDivisionError):
-        multitest.multipletests(np.array([]), method=method)
+def test_no_pvalues_raise_zero_division(method):
+    # independent_filtering falls back to Bonferroni on this error. statsmodels 0.12-0.14 raised it too;
+    # 0.15 returns empty arrays instead, so only PINTS's behaviour is checked here.
     with pytest.raises(ZeroDivisionError):
         adjust_pvalues(np.array([]), method=method)
 

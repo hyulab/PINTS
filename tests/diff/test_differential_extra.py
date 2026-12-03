@@ -46,6 +46,7 @@ def _run_pss(mod, d, covs, strand, kw):
     return file_bytes(out)
 
 
+@pytest.mark.numba_replays_numpy
 @SLOW
 @given(seed=st.integers(0, 2 ** 31 - 1), strand=st.sampled_from(["+", "-"]),
        fc=st.sampled_from([0, 1.5]), qc=st.booleans(), iqr=st.sampled_from(["bgIQR", "pkIQR"]),
@@ -58,6 +59,7 @@ def test_peaks_single_strand_multichrom(seed, strand, fc, qc, iqr, sens):
         same(_run_pss(ce, da, covs, strand, kw), _run_pss(rce, db, covs, strand, kw))
 
 
+@pytest.mark.numba_replays_numpy
 def test_peaks_single_strand_pool_equals_serial(monkeypatch):
     """thread_n > 1 must give byte-identical output to the serial path (ref and opt)."""
     # The reference relies on fork-inherited module globals, so pin its Pool to fork

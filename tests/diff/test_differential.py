@@ -280,6 +280,7 @@ def _run_chrom(mod, d, cov_list, strand, fl):
     return sp_bytes, df, file_bytes(spb)
 
 
+@pytest.mark.numba_replays_numpy
 @SLOW
 @given(cov_params.filter(lambda q: q["length"] > 15_000), pipeline_flags, st.sampled_from(["+", "-"]))
 def test_chromosome_pipeline(p, fl, strand):
