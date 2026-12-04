@@ -15,13 +15,15 @@
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
 # MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 # GNU General Public License for more details.
+import math
 import sys
 
 try:
     import pysam
+    import math
     import numpy as np
     from scipy.stats import poisson, chi2
-    from scipy.special import gamma, digamma, polygamma, gammaln, psi, factorial, xlogy
+    from scipy.special import gamma, digamma, polygamma, gammaln, psi, factorial, xlogy, pdtrc
     from scipy.optimize import fmin_l_bfgs_b as BFGS
     from abc import ABC, abstractmethod
     from collections import defaultdict
@@ -145,7 +147,13 @@ def _poisson_pmf(k, mu):
 # `a` where mask is True and `b` elsewhere, without materialising it, so the result is bit-identical to
 # ``np.where(mask, a, b).sum()``.
 # ---------------------------------------------------------------------------------------------------
+# --fast-math certification tolerances (relative), far above the kernel's measured drift (~1e-11), see `_zip_em_nb`
+_STOP_TOL = 1e-12
+_INIT_TOL = 1e-9
+_LER_TOL = 1e-8
+
 try:
+    import math
     import numba as _nb
 
     @_nb.njit(cache=True)
@@ -197,9 +205,378 @@ try:
             lo += m
         return res
 
+    # -----------------------------------------------------------------------------------------------
+    # --fast-math (drift-tolerant, opt-in): the whole ZIP EM loop in one compiled
+    # function. Same iteration, initialisation and stopping rule as `ZIP.fit`, but hat_z sums are
+    # closed-form (n_zero * v), and exp/log come from LLVM's libm instead of numpy's SIMD kernels, so
+    # results agree to ~1e-15 relative per iteration rather than bit for bit.
+    #
+    # The certainty flags are False when a branch of the exact fit could go the other way under that
+    # drift: the moment initialisation's m >= s2 within _INIT_TOL (a near-tie: pi starts at 0, which EM
+    # never leaves, on one side and at a tiny positive value on the other), or a stopping test
+    # |ll - prev| < stop_diff within _STOP_TOL (relative to |ll|; the measured ll error is ~2e-14). They
+    # don't change the returned values; callers whose results feed discrete decisions (LER) use them to
+    # fall back to the exact fit, or for an init tie pass in numpy's exact moments (m_in, s2_in).
+    # -----------------------------------------------------------------------------------------------
+    @_nb.njit(cache=True, fastmath=False)
+    def _zip_em_nb(k, logfact, counts, zero_first, n_zero, n_total, sum_w, lamb, pi, stop_diff, max_iter, eps):
+        n_iter = 0
+        prev = 0.
+        certain = True
+        nz = float(n_zero)
+        nn = float(n_total - n_zero)
+        m = k.shape[0]
+        while True:
+            v = pi / (pi + np.exp(-lamb) * (1 - pi))
+            pi = nz * v / n_total
+            lamb = sum_w / (nz * (1 - v) + nn)
+            ll = 0.
+            for j in range(m):
+                kj = k[j]
+                if kj == 0:
+                    t = -lamb
+                else:
+                    t = kj * np.log(lamb) - logfact[j] - lamb
+                p = (1 - pi) * min(np.exp(t), 1.)
+                if j == 0 and zero_first:
+                    p += pi
+                ll += np.log(max(p, eps)) * counts[j]
+            if n_iter > 0:
+                d = abs(ll - prev)
+                if abs(d - stop_diff) <= _STOP_TOL * (abs(ll) + abs(prev)):
+                    certain = False
+                if d < stop_diff:
+                    return lamb, pi, ll, True, certain
+                if n_iter > max_iter:
+                    return lamb, pi, ll, False, certain
+            prev = ll
+            n_iter += 1
+
+    @_nb.njit(cache=True)
+    def _zip_fit_window_nb(window, stop_diff, max_iter, eps, max_hist, m_in, s2_in):
+        """Whole `ZIP.fit` for a 1-D integer window (default initialisation; moments m_in, s2_in unless NaN).
+
+        Returns (status, lamb, pi, ll, converged, init_certain, stop_certain); status 0 = all zeros,
+        1 = no zeros (mean), 2 = EM result, -1 = unsupported (negative or very large counts) -> caller uses
+        the exact path.
+        """
+        n = window.shape[0]
+        n_zero = 0
+        s = 0.
+        mx = 0
+        for i in range(n):
+            x = window[i]
+            if x < 0:
+                return -1, 0., 0., 0., False, False, False
+            if x == 0:
+                n_zero += 1
+            if x > mx:
+                mx = x
+            s += x
+        if n_zero == n:
+            return 0, 0., 0., 0., True, True, True
+        if m_in == m_in:
+            m, s2, certain = m_in, s2_in, True
+        else:
+            m = s / n
+            # moment estimators (ZIP.zip_moment_estimators)
+            ss = 0.
+            for i in range(n):
+                d = window[i] - m
+                ss += d * d
+            s2 = ss / n
+            certain = abs(m - s2) > _INIT_TOL * max(m, s2)
+        if m >= s2:
+            pi = 0.
+            lamb = m
+        else:
+            lamb = (s2 + m * m) / m - 1
+            pi = (s2 - m) / (s2 + m * m - m)
+        if n_zero == 0:
+            return 1, s / n, 0., np.nan, True, True, True
+        if mx > max_hist:
+            return -1, 0., 0., 0., False, False, False
+        hist = np.zeros(mx + 1, dtype=np.int64)
+        for i in range(n):
+            hist[window[i]] += 1
+        nu = 0
+        for v in range(mx + 1):
+            if hist[v] > 0:
+                nu += 1
+        k = np.empty(nu, dtype=np.float64)
+        logfact = np.empty(nu, dtype=np.float64)
+        counts = np.empty(nu, dtype=np.float64)
+        j = 0
+        for v in range(mx + 1):
+            if hist[v] > 0:
+                k[j] = v
+                logfact[j] = math.lgamma(v + 1.)
+                counts[j] = hist[v]
+                j += 1
+        lamb, pi, ll, conv, c = _zip_em_nb(k, logfact, counts, True, n_zero, n, s, lamb, pi, stop_diff, max_iter,
+                                           eps)
+        return 2, lamb, pi, ll, conv, certain, c
+
+    @_nb.njit(cache=True)
+    def _zip_fit_counts_nb(k, logfact, cnt, n, stop_diff, max_iter, eps):
+        """`ZIP.fit` (default initialisation) from a histogram: values k (sorted, k[0] == 0, float64), their
+        counts cnt (may contain zeros) and n = cnt.sum(). Returns (status, lamb, pi, certain) with the
+        statuses of `_zip_fit_window_nb`; status 0 (all zeros, or an empty window, which `fit` also treats
+        as all zeros) returns lamb = 0."""
+        n_zero = cnt[0]
+        if n_zero == n:
+            return 0, 0., 0., True
+        s = 0.
+        for j in range(k.shape[0]):
+            s += k[j] * cnt[j]
+        m = s / n
+        if n_zero == 0:
+            return 1, m, 0., True
+        ss = 0.
+        for j in range(k.shape[0]):
+            d = k[j] - m
+            ss += cnt[j] * d * d
+        s2 = ss / n
+        certain = abs(m - s2) > _INIT_TOL * max(m, s2)
+        if m >= s2:
+            pi = 0.
+            lamb = m
+        else:
+            lamb = (s2 + m * m) / m - 1
+            pi = (s2 - m) / (s2 + m * m - m)
+        lamb, pi, ll, conv, c = _zip_em_nb(k, logfact, cnt, True, n_zero, n, s, lamb, pi, stop_diff, max_iter, eps)
+        return 2, lamb, pi, certain and c
+
+    @_nb.njit(cache=True)
+    def _ler_mus_nb(env_a, env_b, starts, ends, stop_diff, max_iter, eps, max_hist):
+        """ZIP lambda of ``concatenate((env_a with [starts[c], ends[c]) removed, env_b))`` for every candidate
+        c, from one histogram of env_a + env_b minus each candidate's segment. Returns (mus, status,
+        certain, exact): status -1 everywhere if the inputs are unsupported (negative or very large values);
+        exact[c] when the result is bit-identical to `ZIP.fit`'s (status 0 or 1, or pi = 0 throughout,
+        where lambda is sum / n as in `fit`)."""
+        nc = starts.shape[0]
+        mus = np.zeros(nc)
+        status = np.full(nc, -1, dtype=np.int64)
+        certain = np.zeros(nc, dtype=np.bool_)
+        exact = np.zeros(nc, dtype=np.bool_)
+        mx = 0
+        for x in env_a:
+            if x < 0:
+                return mus, status, certain, exact
+            mx = max(mx, x)
+        for x in env_b:
+            if x < 0:
+                return mus, status, certain, exact
+            mx = max(mx, x)
+        if mx > max_hist:
+            return mus, status, certain, exact
+        hist = np.zeros(mx + 1, dtype=np.int64)
+        for x in env_a:
+            hist[x] += 1
+        for x in env_b:
+            hist[x] += 1
+        idx = np.full(mx + 1, -1, dtype=np.int64)
+        nu = 0
+        for v in range(mx + 1):
+            if hist[v] > 0 or v == 0:  # value 0 always present, so k[0] == 0
+                idx[v] = nu
+                nu += 1
+        k = np.empty(nu)
+        logfact = np.empty(nu)
+        full = np.empty(nu)
+        for v in range(mx + 1):
+            j = idx[v]
+            if j >= 0:
+                k[j] = v
+                logfact[j] = math.lgamma(v + 1.)
+                full[j] = hist[v]
+        n_full = env_a.shape[0] + env_b.shape[0]
+        for c in range(nc):
+            cnt = full.copy()
+            a, b = starts[c], ends[c]
+            for i in range(a, b):
+                cnt[idx[env_a[i]]] -= 1
+            st, lamb, pi, cert = _zip_fit_counts_nb(k, logfact, cnt, n_full - (b - a), stop_diff, max_iter, eps)
+            mus[c] = lamb
+            status[c] = st
+            certain[c] = cert
+            exact[c] = st == 0 or st == 1 or pi == 0.
+        return mus, status, certain, exact
+
+
+    # ---- one EM iteration of `ZIP._fit_fast` in a single call, bit-identical to the numpy version ------------
+    # First sum, (v where zero else 0.0): adding 0.0 changes nothing, so each of _pw_masked's partial sums is v
+    # added to itself as many times as its range has zeros. With per-lane zero counts (the leaves of the tree
+    # start at multiples of 8, so lane j is index j mod 8), every leaf is a lookup in a table of repeated
+    # additions of v, combined in _pw_masked's order.
+    @_nb.njit(cache=True)
+    def _zero_counts(mask):
+        n = mask.shape[0]
+        pref = np.zeros(n + 1, np.int32)
+        lane = np.zeros((8, n // 8 + 2), np.int32)
+        for i in range(n):
+            pref[i + 1] = pref[i] + (1 if mask[i] else 0)
+        for r in range(8):
+            q = 0
+            for i in range(r, n, 8):
+                lane[r, q + 1] = lane[r, q] + (1 if mask[i] else 0)
+                q += 1
+            while q + 1 < lane.shape[1]:
+                lane[r, q + 1] = lane[r, q]
+                q += 1
+        return pref, lane
+
+    @_nb.njit(cache=True)
+    def _pw_counted(pref, lane, tab, lo, n):
+        if n < 8:
+            return tab[pref[lo + n] - pref[lo]]
+        elif n <= 128:
+            m = n - (n % 8)
+            q0 = lo // 8
+            q1 = (lo + m) // 8
+            r0 = tab[lane[0, q1] - lane[0, q0]]
+            r1 = tab[lane[1, q1] - lane[1, q0]]
+            r2 = tab[lane[2, q1] - lane[2, q0]]
+            r3 = tab[lane[3, q1] - lane[3, q0]]
+            r4 = tab[lane[4, q1] - lane[4, q0]]
+            r5 = tab[lane[5, q1] - lane[5, q0]]
+            r6 = tab[lane[6, q1] - lane[6, q0]]
+            r7 = tab[lane[7, q1] - lane[7, q0]]
+            res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))
+            a = tab[1]
+            for _ in range(pref[lo + n] - pref[lo + m]):
+                res += a
+            return res
+        else:
+            n2 = n // 2
+            n2 -= n2 % 8
+            return _pw_counted(pref, lane, tab, lo, n2) + _pw_counted(pref, lane, tab, lo + n2, n - n2)
+
+    @_nb.njit(cache=True)
+    def _masked_sum_zero(pref, lane, a):
+        """`_masked_sum(mask, a, 0.)` for a >= 0, from `_zero_counts(mask)`."""
+        tab = np.empty(17)
+        tab[0] = 0.0
+        for c in range(1, 17):
+            tab[c] = tab[c - 1] + a
+        res = 0.0
+        n = pref.shape[0] - 1
+        lo = 0
+        while lo < n:
+            m = min(8192, n - lo)
+            res += _pw_counted(pref, lane, tab, lo, m)
+            lo += m
+        return res
+
+    # Second sum, ((1 - v) where zero else 1.0): the same additions as _pw_masked, the value picked by indexing
+    # instead of a branch (the mask is random, so the branch is mispredicted about half the time).
+    @_nb.njit(cache=True)
+    def _pw_indexed(m8, lo, n, ab):
+        if n < 8:
+            res = 0.0
+            for i in range(lo, lo + n):
+                res += ab[m8[i]]
+            return res
+        elif n <= 128:
+            r0 = ab[m8[lo]]
+            r1 = ab[m8[lo + 1]]
+            r2 = ab[m8[lo + 2]]
+            r3 = ab[m8[lo + 3]]
+            r4 = ab[m8[lo + 4]]
+            r5 = ab[m8[lo + 5]]
+            r6 = ab[m8[lo + 6]]
+            r7 = ab[m8[lo + 7]]
+            i = 8
+            m = n - (n % 8)
+            while i < m:
+                r0 += ab[m8[lo + i]]
+                r1 += ab[m8[lo + i + 1]]
+                r2 += ab[m8[lo + i + 2]]
+                r3 += ab[m8[lo + i + 3]]
+                r4 += ab[m8[lo + i + 4]]
+                r5 += ab[m8[lo + i + 5]]
+                r6 += ab[m8[lo + i + 6]]
+                r7 += ab[m8[lo + i + 7]]
+                i += 8
+            res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))
+            while i < n:
+                res += ab[m8[lo + i]]
+                i += 1
+            return res
+        else:
+            n2 = n // 2
+            n2 -= n2 % 8
+            return _pw_indexed(m8, lo, n2, ab) + _pw_indexed(m8, lo + n2, n - n2, ab)
+
+    @_nb.njit(cache=True)
+    def _masked_sum_indexed(m8, a, b):
+        """`_masked_sum(mask, a, b)` with `m8 = mask.view(np.uint8)`."""
+        ab = np.empty(2)
+        ab[0] = b
+        ab[1] = a
+        res = 0.0
+        n = m8.shape[0]
+        lo = 0
+        while lo < n:
+            m = min(8192, n - lo)
+            res += _pw_indexed(m8, lo, m, ab)
+            lo += m
+        return res
+
+    @_nb.njit(cache=True)
+    def _em_step(pref, lane, m8, v, n_obs, sum_w, kf, logfact, buf):
+        """M-step and the log-likelihood terms before exp: buf[:-1] = xlogy(k, lamb) - logfact - lamb, and
+        buf[-1] = -lamb for the next E-step. math.log is the C library's log, as in scipy's xlogy."""
+        pi = _masked_sum_zero(pref, lane, v) / n_obs
+        lamb = sum_w / _masked_sum_indexed(m8, 1 - v, 1.)
+        if not (lamb >= 0):
+            return pi, lamb, False
+        log_lamb = math.log(lamb) if lamb > 0 else -math.inf
+        n = kf.shape[0]
+        for i in range(n):
+            x = kf[i] * log_lamb if kf[i] != 0 else 0.0  # xlogy: 0 where k == 0
+            buf[i] = (x - logfact[i]) - lamb
+        buf[n] = -lamb
+        return pi, lamb, True
+
+    @_nb.njit(cache=True)
+    def _ll_clip(t, pi, zero_first, eps):
+        """(1 - pi) * minimum(exp_terms, 1), pi added to the count-0 term, then maximum(., eps): in place."""
+        q = 1 - pi
+        for i in range(t.shape[0]):
+            e = t[i]
+            t[i] = q * (e if e < 1. else 1.)
+        if zero_first:
+            t[0] += pi
+        for i in range(t.shape[0]):
+            if not (t[i] > eps):
+                t[i] = eps
+
     _HAS_NUMBA = True
 except ImportError:  # pragma: no cover
     _HAS_NUMBA = False
+
+# `--fast-math` switch; `configure_fast_math` is called by `peak_calling` before any worker process is
+# created (workers inherit/receive the same setting).
+FAST_MATH = False
+
+
+def configure_fast_math(enabled):
+    """Turn the --fast-math kernels on or off. Without numba they stay off, so results are exact. Returns the active
+    setting."""
+    global FAST_MATH
+    FAST_MATH = bool(enabled) and _HAS_NUMBA
+    return FAST_MATH
+
+
+def _apply_fast_math(enabled):
+    """`register_option` hook for `peak_calling(fast_math=...)` / `--fast-math`."""
+    if not configure_fast_math(enabled) and enabled:
+        return "--fast-math needs numba, which could not be imported; using the exact fits instead."
+    return None
+
+
+register_option("fast_math", False, _apply_fast_math)
 
 
 def numba_warmup():
@@ -209,9 +586,33 @@ def numba_warmup():
         m = np.zeros(300, dtype=bool)
         m[::3] = True
         _masked_sum(m, 0.5, 1.0)
+        if FAST_MATH:
+            for dt in (np.int8, np.int16, np.int32, np.int64):
+                _zip_fit_window_nb(np.array([0, 1, 2, 0], dtype=dt), 1e-4, 1000, np.finfo(float).eps, 1 << 20, np.nan,
+                                   np.nan)
+            k = np.arange(3, dtype=np.float64)
+            _zip_em_nb(k, gammaln(k + 1), np.ones(3, dtype=np.float64), True, 1, 3, 3., 1., 0.3, 1e-4, 1000,
+                       np.finfo(float).eps)
+            se = np.array([0, 1], dtype=np.int64)
+            for dt in (np.int8, np.int16, np.int32, np.int64):
+                e = np.array([0, 1, 2, 0, 3], dtype=dt)
+                _ler_mus_nb(e, e, se, se + 1, 1e-4, 1000, np.finfo(float).eps, 1 << 20)
 
 
 _EPS = np.finfo(float).eps
+
+
+def _unique_counts(window):
+    """``np.unique(window, return_counts=True)``; for non-negative integer windows from a bincount, which gives the
+    same values, counts and dtypes without sorting the window. Windows with counts of 2^20 or more (the bincount
+    would allocate one slot per value up to the largest) and uint64 windows (which ``np.bincount`` rejects before
+    NumPy 2.1) use ``np.unique``."""
+    if (window.ndim == 1 and window.dtype.kind in "iu" and window.dtype != np.uint64 and window.shape[0]
+            and window.min() >= 0 and window.max() < 1 << 20):
+        bc = np.bincount(window)
+        u = np.flatnonzero(bc)
+        return u.astype(window.dtype), bc[u]
+    return np.unique(window, return_counts=True)
 
 
 class _LLCache:
@@ -439,7 +840,7 @@ class ZIP(StatModel):
         I = len(window)
         prev_likelihood = 0.
         likelihoods = []
-        u_ele, c_ele = np.unique(window, return_counts=True)
+        u_ele, c_ele = _unique_counts(window)
         if _HAS_NUMBA and not self.debug and window.ndim == 1:
             fast = self._fit_fast(window, zero_elements, u_ele, c_ele, I, lamb, pi)
             if fast is not None:
@@ -469,6 +870,25 @@ class ZIP(StatModel):
             prev_likelihood = likelihood
             n_iter += 1
 
+    def fit_fast_math(self, window):
+        """--fast-math: `fit` computed by one compiled kernel; agrees with `fit` to ~1e-12 relative, not
+        bit for bit. Used for the final local background of a tested window, whose fit feeds continuous
+        quantities. Discrete decisions (LER masking) use the kernel only where `_ler_fast_ok` and the
+        certified LER paths below prove the decision equals the exact fit's; thresholds always use `fit`.
+        Falls back to `fit` when unsupported."""
+        if _HAS_NUMBA and not self.debug and (self.init_mu is None or self.init_pi is None) \
+                and isinstance(window, np.ndarray) and window.ndim == 1 and window.dtype.kind in "iu" \
+                and window.shape[0] > 0:
+            st, lamb, pi, ll, conv, _, _ = _zip_fit_window_nb(window, float(self.stop_diff), int(self.max_iter),
+                                                              _EPS, 1 << 20, np.nan, np.nan)
+            if st == 0:
+                return 0, 0, 0, 0, True
+            if st == 1:
+                return lamb, lamb, 0, np.nan, True
+            if st == 2:
+                return lamb, lamb, pi, ll, conv
+        return self.fit(window)
+
     def _fit_fast(self, window, zero_elements, u_ele, c_ele, I, lamb, pi):
         """
         Same EM iterations as `fit`, without materialising hat_z / indicator arrays.
@@ -477,23 +897,41 @@ class ZIP(StatModel):
         sums with numpy's summation tree, and for 0 <= v <= 1 (indicator * window) equals the float64
         cast of window bit for bit. Returns None (caller runs the original loop from the start) whenever
         a precondition does not hold, so results are always identical to the original implementation.
+
+        Each iteration is one compiled call (`_em_step`: both masked sums, the M-step and the log-likelihood
+        terms before exp) plus numpy's exp and log, the only operations whose results depend on the
+        implementation. Everything else is correctly rounded arithmetic in the same order as the numpy code.
+        The next E-step's exp(-lamb) is computed in the same np.exp call as the log-likelihood terms.
         """
         sum_w = window.astype(np.float64).sum()
         if not np.isfinite(sum_w) or not _LLCache.supported(u_ele):
             return None
-        llc = _LLCache(u_ele, c_ele)
+        k = u_ele - np.asarray(0)   # same promotion as scipy's ``asarray(k) - asarray(loc)``
+        kf = k.astype(np.float64)
+        logfact = gammaln(k + 1)
+        zero_first = bool(u_ele[0] == 0)  # u_ele is sorted and unique
+        n_u = k.shape[0]
+        buf = np.empty(n_u + 1)
+        terms = buf[:n_u]
         mask = np.ascontiguousarray(zero_elements)
+        pref, lane = _zero_counts(mask)
+        m8 = mask.view(np.uint8)
+        exp_neg_lamb = np.exp(-lamb)
         n_iter = 0
         prev_likelihood = 0.
         while True:
-            v = pi / (pi + np.exp(-lamb) * (1 - pi))
+            v = pi / (pi + exp_neg_lamb * (1 - pi))
             if not (0. <= v <= 1.):
                 return None
-            pi = np.float64(_masked_sum(mask, float(v), 0.)) / I        # == hat_z.sum() / I
-            lamb = sum_w / np.float64(_masked_sum(mask, float(1 - v), 1.))  # == (ind * w).sum() / ind.sum()
-            if not (lamb >= 0):
+            pi_f, lamb_f, ok = _em_step(pref, lane, m8, float(v), I, float(sum_w), kf, logfact, buf)
+            pi, lamb = np.float64(pi_f), np.float64(lamb_f)
+            if not ok:
                 return None
-            likelihood = llc.log_likelihood(pi, lamb)
+            np.exp(buf, out=buf)
+            exp_neg_lamb = buf[n_u]
+            _ll_clip(terms, pi_f, zero_first, _EPS)
+            np.log(terms, out=terms)
+            likelihood = (terms * c_ele).sum()
             if n_iter > 0:
                 if abs(likelihood - prev_likelihood) < self.stop_diff:
                     return lamb, lamb, pi, likelihood, True
@@ -551,6 +989,31 @@ class ZIP(StatModel):
         p_value = chi2.sf(statistic, df=2)
         return statistic, p_value
 
+    def lrt_fast_math(self, group_1_obs, group_2_obs):
+        """--fast-math: `lrt` with the three fits from the compiled kernel, which also returns
+        the log-likelihood at the fitted parameters (the exact `log_likelihood` is used where it doesn't:
+        windows without zeros, or kernel fallbacks). The fits sit at the likelihood optimum, so the
+        statistic is insensitive to first order to the kernel's ~1e-11 parameter drift. Falls back to `lrt`
+        when the kernel can't be used."""
+        g1, g2 = np.asarray(group_1_obs), np.asarray(group_2_obs)
+        if not (_HAS_NUMBA and not self.debug and (self.init_mu is None or self.init_pi is None)
+                and g1.ndim == 1 and g2.ndim == 1 and g1.dtype.kind in "iu" and g2.dtype.kind in "iu"
+                and g1.shape[0] > 0 and g2.shape[0] > 0):
+            return self.lrt(group_1_obs, group_2_obs)
+        sd, mi = float(self.stop_diff), int(self.max_iter)
+
+        def loglik(obs):
+            r = _zip_fit_window_nb(obs, sd, mi, _EPS, 1 << 20, np.nan, np.nan)
+            if r[0] == 0:
+                return 0.  # all zeros: lamb = pi = 0 and every pmf is 1
+            if r[0] == 2:
+                return r[3]
+            lamb, _, pi, _, _ = self.fit(obs) if r[0] < 0 else (r[1], r[1], 0., 0., True)
+            return ZIP.log_likelihood(obs, pi, lamb)
+
+        statistic = 2 * (loglik(g1) + loglik(g2) - loglik(np.concatenate((g1, g2))))
+        return statistic, _chi2_sf_df2(statistic)
+
     @staticmethod
     def zip_cdf(x, pi, lambda_):
         """
@@ -576,6 +1039,122 @@ class ZIP(StatModel):
     def sf(self, peak_mu, peak_var, peak_pi, le_mu, le_var, le_pi):
         from scipy.stats import poisson
         return poisson.sf(peak_mu, le_mu)
+
+
+def _chi2_sf_df2(x):
+    """chi2.sf(x, df=2) without scipy's per-call overhead: exp(-x / 2) on the support x >= 0 (within 1e-12
+    relative of scipy), 1 below it, and 0 once exp(-x / 2) leaves the normal range (scipy returns 0 from
+    x ~ 1432.7 and subnormals just below; either way p < 1e-307)."""
+    if x != x:
+        return np.nan
+    if x <= 0:
+        return 1.
+    return 0. if x / 2 > 7.09782712893383996843e2 else math.exp(-x / 2)
+
+
+def lrt_background(stat_tester, window, background):
+    """LRT of a tested window against its local background: compiled kernel with --fast-math."""
+    if FAST_MATH and isinstance(stat_tester, ZIP):
+        return stat_tester.lrt_fast_math(window, background)
+    return stat_tester.lrt(window, background)
+
+
+def fit_background(stat_tester, window):
+    """Final local-background fit of a tested window: compiled kernel with --fast-math, exact otherwise."""
+    if FAST_MATH and isinstance(stat_tester, ZIP):
+        return stat_tester.fit_fast_math(window)
+    return stat_tester.fit(window)
+
+
+# ---------------------------------------------------------------------------------------------------
+# --fast-math in LER: the local-environment refinement only keeps discrete decisions (mask a sub-peak or
+# not), so its fits may come from the kernel as long as every decision is certified to equal the exact
+# fit's. A decision is certified when the compared quantities are further from their cutoff than the
+# kernel's error bound (_LER_TOL relative; exact zeros carry no error); otherwise the caller redoes the
+# exact fits. LER output is then identical to the exact path's, and only `fit_background` drifts.
+# ---------------------------------------------------------------------------------------------------
+def _ler_fast_ok(stat_tester, *windows):
+    return FAST_MATH and _HAS_NUMBA and isinstance(stat_tester, ZIP) and not stat_tester.debug \
+        and (stat_tester.init_mu is None or stat_tester.init_pi is None) \
+        and all(isinstance(w, np.ndarray) and w.ndim == 1 and w.dtype.kind in "iu" for w in windows)
+
+
+def _certified_ler_mus(stat_tester, env_l, env_r, se_l, se_r):
+    """`bg_mus` of bgIQR's many-candidate LER (candidates in se_l, then se_r), or None when any
+    ``v < outlier_t`` decision could differ from the exact fits'.
+
+    Kernel values carry a relative error bound (_LER_TOL), bit-exact ones none, and the threshold
+    (q1 - IQR) moves by at most 3x the largest bound. Ties are common here (masking sub-peaks with the
+    same counts leaves identical histograms), and only exact values can resolve them, so those calls fall
+    back to the exact fits; refitting just the candidates near the threshold's order statistics refits
+    almost all of them.
+    """
+    if not _ler_fast_ok(stat_tester, env_l, env_r):
+        return None
+    mus, errs = [], []
+    for env_a, env_b, coords in ((env_l, env_r, se_l), (env_r, env_l, se_r)):
+        if not coords:
+            continue
+        st = np.array([b for b, _ in coords], dtype=np.int64)
+        en = np.array([e for _, e in coords], dtype=np.int64)
+        if (st < 0).any() or (en < st).any():
+            return None
+        en = np.minimum(en, env_a.shape[0])
+        st = np.minimum(st, en)
+        m, status, cert, exact = _ler_mus_nb(np.ascontiguousarray(env_a), np.ascontiguousarray(env_b), st, en,
+                                             float(stat_tester.stop_diff), int(stat_tester.max_iter), _EPS, 1 << 20)
+        if (status < 0).any() or not cert.all() or not np.isfinite(m).all():
+            return None
+        mus.append(m)
+        errs.append(np.where(exact, 0., _LER_TOL * np.abs(m)))
+    mus, errs = np.concatenate(mus), np.concatenate(errs)
+    if errs.max() > 0:
+        outlier_t, _ = IQR.get_outlier_threshold(list(mus))
+        if not (np.abs(mus - outlier_t) > errs + 3 * errs.max()).all():
+            return None
+    return list(mus)
+
+
+def _kernel_mu_is_exact(r):
+    """A `_zip_fit_window_nb` result whose lambda is bit-identical to `ZIP.fit`'s: all zeros, no zeros
+    (mean), or pi = 0 throughout (lambda = sum / n; pi starts at 0 from the moments and EM keeps it)."""
+    return r[0] in (0, 1) or r[2] == 0.
+
+
+def _certified_fit(stat_tester, window):
+    """Kernel fit whose stopping decisions match the exact fit's, or None. An initialisation near-tie is
+    resolved with numpy's moments, which are bit-identical to `ZIP.zip_moment_estimators`'s."""
+    sd, mi = float(stat_tester.stop_diff), int(stat_tester.max_iter)
+    r = _zip_fit_window_nb(window, sd, mi, _EPS, 1 << 20, np.nan, np.nan)
+    if r[0] >= 0 and not r[5]:
+        r = _zip_fit_window_nb(window, sd, mi, _EPS, 1 << 20, float(window.mean()), float(window.var()))
+    return r if r[0] >= 0 and r[5] and r[6] else None
+
+
+def _certified_ler_single(stat_tester, peak_window, background_window, fdr_target, enable_eler, peak_threshold):
+    """The few-candidate LER decision ``sf(mu_pk, mu_bg) < fdr_target or (enable_eler and mu_pk >
+    peak_threshold)`` from kernel fits, or None when it could differ from the exact fits' decision."""
+    if not _ler_fast_ok(stat_tester, peak_window, background_window):
+        return None
+    pk, bg = _certified_fit(stat_tester, peak_window), _certified_fit(stat_tester, background_window)
+    if pk is None or bg is None:
+        return None
+    mu_pk, mu_bg = pk[1], bg[1]
+    e_pk = 0. if _kernel_mu_is_exact(pk) else _LER_TOL * abs(mu_pk)
+    if enable_eler:
+        if abs(mu_pk - peak_threshold) <= e_pk:
+            return None
+        if mu_pk > peak_threshold:
+            return True
+    if bg[0] == 0 or not mu_bg > 0:  # degenerate background: leave it to the exact path
+        return None
+    k = math.floor(mu_pk)  # poisson.sf(mu_pk, mu_bg) == pdtrc(floor(mu_pk), mu_bg) for mu_pk >= 0
+    if e_pk > 0 and min(mu_pk - k, k + 1 - mu_pk) <= e_pk:
+        return None
+    p = pdtrc(k, mu_bg)
+    if not abs(p - fdr_target) > 1e-3 * fdr_target:
+        return None
+    return bool(p < fdr_target)
 
 
 class IQR(ABC):
@@ -786,21 +1365,26 @@ class bgIQR(IQR):
 
         n_candidate = len(uncertain_se_l) + len(uncertain_se_r)
         if n_candidate > 3:
-            for b, s in uncertain_se_l:
-                le = np.copy(local_env_left)
-                le[b:s] = -1
-                background_window = np.concatenate((le, local_env_right), axis=None)
+            fast_mus = _certified_ler_mus(stat_tester, local_env_left, local_env_right, uncertain_se_l,
+                                          uncertain_se_r) if FAST_MATH else None
+            if fast_mus is not None:
+                bg_mus = fast_mus
+            else:
+                for b, s in uncertain_se_l:
+                    le = np.copy(local_env_left)
+                    le[b:s] = -1
+                    background_window = np.concatenate((le, local_env_right), axis=None)
 
-                mu_, var_, pi_, llc_, _ = stat_tester.fit(background_window[background_window >= 0])
-                bg_mus.append(mu_)
+                    mu_, var_, pi_, llc_, _ = stat_tester.fit(background_window[background_window >= 0])
+                    bg_mus.append(mu_)
 
-            for b, s in uncertain_se_r:
-                le = np.copy(local_env_right)
-                le[b:s] = -1
-                background_window = np.concatenate((le, local_env_left), axis=None)
+                for b, s in uncertain_se_r:
+                    le = np.copy(local_env_right)
+                    le[b:s] = -1
+                    background_window = np.concatenate((le, local_env_left), axis=None)
 
-                mu_, var_, pi_, llc_, _ = stat_tester.fit(background_window[background_window >= 0])
-                bg_mus.append(mu_)
+                    mu_, var_, pi_, llc_, _ = stat_tester.fit(background_window[background_window >= 0])
+                    bg_mus.append(mu_)
 
             outlier_t, _ = bgIQR.get_outlier_threshold(bg_mus)
             for k, v in enumerate(bg_mus):
@@ -820,12 +1404,15 @@ class bgIQR(IQR):
                 cache_key = __CACHE_KEY_FORMAT__ % (re_coords[k][0], re_coords[k][1])
                 background_window = ler_candidate_background(coverage_info, b, s, query_end_left,
                                                              query_start_right)
-                mu_pk, var_pk, pi_pk, llc_pk, _ = stat_tester.fit(coverage_info[b:s])
-                mu_bg, var_bg, pi_bg, llc_bg, _ = stat_tester.fit(background_window)
+                masked = _certified_ler_single(stat_tester, coverage_info[b:s], background_window, fdr_target,
+                                               enable_eler, peak_threshold) if FAST_MATH else None
+                if masked is None:
+                    mu_pk, var_pk, pi_pk, llc_pk, _ = stat_tester.fit(coverage_info[b:s])
+                    mu_bg, var_bg, pi_bg, llc_bg, _ = stat_tester.fit(background_window)
 
-                p_val_formal = stat_tester.sf(mu_pk, var_pk, pi_pk, mu_bg, var_bg, pi_bg)
-                if p_val_formal < fdr_target or (
-                        enable_eler and mu_pk > peak_threshold):
+                    p_val_formal = stat_tester.sf(mu_pk, var_pk, pi_pk, mu_bg, var_bg, pi_bg)
+                    masked = p_val_formal < fdr_target or (enable_eler and mu_pk > peak_threshold)
+                if masked:
                     new_local_env[se_coords[k][0]:se_coords[k][1]] = -1
                     ler_count += 1
                     cache[cache_key] = 1
@@ -884,12 +1471,15 @@ class pkIQR(IQR):
             for k, (b, s) in enumerate(re_l):
                 background_window = ler_candidate_background(coverage_info, b, s, query_end_left,
                                                              query_start_right)
-                mu_pk, var_pk, pi_pk, llc_pk, _ = stat_tester.fit(coverage_info[b:s])
-                mu_bg, var_bg, pi_bg, llc_bg, _ = stat_tester.fit(background_window)
+                masked = _certified_ler_single(stat_tester, coverage_info[b:s], background_window, fdr_target,
+                                               enable_eler, peak_threshold) if FAST_MATH else None
+                if masked is None:
+                    mu_pk, var_pk, pi_pk, llc_pk, _ = stat_tester.fit(coverage_info[b:s])
+                    mu_bg, var_bg, pi_bg, llc_bg, _ = stat_tester.fit(background_window)
 
-                p_val_formal = stat_tester.sf(mu_pk, var_pk, pi_pk, mu_bg, var_bg, pi_bg)
-                if p_val_formal < fdr_target or (
-                        enable_eler and mu_pk > peak_threshold):
+                    p_val_formal = stat_tester.sf(mu_pk, var_pk, pi_pk, mu_bg, var_bg, pi_bg)
+                    masked = p_val_formal < fdr_target or (enable_eler and mu_pk > peak_threshold)
+                if masked:
                     new_local_env[se_l[k][0]:se_l[k][1]] = -1
                     ler_count += 1
         return new_local_env[new_local_env >= 0], ler_count
