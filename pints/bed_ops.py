@@ -17,6 +17,8 @@ Each function reproduces, byte for byte, what PINTS got from pybedtools + bedtoo
 Only what PINTS writes is supported (tab-separated BED records, no header, track or comment lines);
 other input raises ValueError instead of being silently treated differently.
 """
+from array import array
+
 import numpy as np
 
 _S_THRESHOLD = 16  # libstdc++ _S_threshold
@@ -170,23 +172,54 @@ def _start_column(row):
 def sort_lines(lines, start_column=None):
     """`lines` (BED or GFF/GTF records, told apart by their first record unless `start_column` is given) in
     ``bedtools sort`` order."""
-    rows = _fields(lines)
-    if start_column is None and rows:
-        start_column = _start_column(rows[0])
+    if start_column is None and lines:
+        start_column = _start_column(_fields(lines[:1])[0])
+    # Only each record's chromosome and start are kept (line number and start, 16 bytes a record): splitting every
+    # record into its fields at once held several times the file in memory, tens of GB for a --debug GTF.
     by_chrom = {}
-    for i, r in enumerate(rows):
-        by_chrom.setdefault(r[0], []).append(i)
+    for i, ln in enumerate(lines):
+        r = ln.rstrip("\n").split("\t", start_column)
+        if len(r) < 3:  # with at most start_column + 1 >= 3 pieces, as many fields as a full split up to 3
+            raise ValueError("not a BED record: %r" % ln.rstrip("\n"))
+        entry = by_chrom.get(r[0])
+        if entry is None:
+            entry = by_chrom[r[0]] = (array("q"), array("q"))
+        entry[0].append(i)
+        entry[1].append(int(r[start_column - 1]))
     out = []
     for chrom in sorted(by_chrom, key=lambda c: c.encode()):
-        members = by_chrom[chrom]
+        members, starts = by_chrom.pop(chrom)
         # a zero-length record is loaded as [start - 1, end + 1) and sorted on start + 1: its own start
-        starts = np.fromiter((int(rows[i][start_column - 1]) for i in members), dtype=np.int64, count=len(members))
-        if np.unique(starts).shape[0] == starts.shape[0]:
-            order = np.argsort(starts, kind="stable").tolist()
-        else:
-            order = _std_sort(list(range(len(members))), starts.tolist())
+        order = _chrom_order(np.frombuffer(starts, dtype=np.int64))
         out.extend(lines[members[j]] for j in order)
     return out
+
+
+def _chrom_order(starts):
+    """Positions of one chromosome's records (`starts`, int64, in input order) in ``bedtools sort`` order."""
+    if np.unique(starts).shape[0] == starts.shape[0]:
+        return np.argsort(starts, kind="stable").tolist()
+    return _std_sort(list(range(starts.shape[0])), starts.tolist())
+
+
+def sort_order_codes(codes, names, starts):
+    """
+    Row numbers of records in ``bedtools sort`` order, without their lines: `codes` (int, one per row, input order)
+    index `names` (the chromosomes), `starts` are the rows' sort keys (the column `sort_lines` sorts on). The same
+    order `sort_lines` gives the records written as lines in this row order.
+    """
+    codes = np.asarray(codes)
+    starts = np.asarray(starts, dtype=np.int64)
+    if codes.shape[0] == 0:
+        return np.zeros(0, dtype=np.int64)
+    by_code = np.argsort(codes, kind="stable")  # each chromosome's rows, in input order
+    bounds = np.searchsorted(codes[by_code], np.arange(len(names) + 1))
+    out = []
+    for k in sorted(range(len(names)), key=lambda c: names[c].encode()):
+        members = by_code[bounds[k]:bounds[k + 1]]
+        if members.shape[0]:
+            out.append(members[np.asarray(_chrom_order(starts[members]), dtype=np.int64)])
+    return np.concatenate(out)
 
 
 def _span(r):
