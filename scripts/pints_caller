@@ -169,6 +169,10 @@ if __name__ == "__main__":
     group.add_argument("--eler-lower-bound", dest="eler_lower_bound", action="store", default=1., type=float,
                        required=False, help="Lower bound of the empirical estimation for the density of "
                                             "potential true peaks in the local background.")
+    group.add_argument("--fast-math", action="store_true", dest="fast_math", required=False, default=False,
+                       help="Fit the local background with compiled kernels (needs numba). Faster, but p-values and "
+                            "padj differ slightly from the default (relative differences up to about 1e-6), which "
+                            "can change a few calls. Off by default.")
     group.add_argument("--disable-small", action="store_true", required=False, default=False,
                        help="Set this switch to prevent PINTS from reporting very short peaks"
                             "(shorter than --small-peak-threshold)")
